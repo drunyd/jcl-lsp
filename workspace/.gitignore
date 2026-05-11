@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Editor directories
+*.code-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.log
+*.tmp
+
+# Test coverage
+coverage/
+*.profraw
+*.prof
+
+# Release artifacts
+*.exe

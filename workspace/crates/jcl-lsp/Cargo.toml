@@ -1,0 +1,16 @@
+[package]
+name = "jcl-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "jcl-lsp"
+path = "src/main.rs"
+
+[dependencies]
+jcl-parser = { path = "../jcl-parser" }
+jcl-analyzer = { path = "../jcl-analyzer" }
+jcl-common = { path = "../jcl-common" }
