@@ -161,6 +161,14 @@ impl Lexer {
         &self.diagnostics
     }
 
+    /// Returns the complete list of tokens.
+    ///
+    /// Used by the parser to consume the token stream independently
+    /// of the lexer's iterator interface.
+    pub fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
     // ── Internal tokenization ────────────────────────────────
 
     fn tokenize_all(&mut self) {
@@ -309,6 +317,11 @@ impl Lexer {
     /// Tokenizes operands on a JCL statement line.
     fn tokenize_operands(&mut self) {
         while self.pos < self.input.len() && !self.at_line_end() {
+            // Stop at column 72 (continuation/sequence number area).
+            // The continuation character itself should not be tokenized.
+            if self.col >= 72 {
+                break;
+            }
             let c = self.input[self.pos];
 
             // Skip spaces (operand separator in free form)

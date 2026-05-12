@@ -47,7 +47,7 @@ impl Backend {
 
         // Convert parser diagnostics to LSP diagnostics
         let diagnostics: Vec<lspt::Diagnostic> = match parse_result {
-            Ok(()) => {
+            Ok(_) => {
                 // No parse errors, but check for placeholder ERROR detection
                 let mut diags = Vec::new();
 

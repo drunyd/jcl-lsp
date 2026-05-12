@@ -16,21 +16,26 @@
 //! Input → Lexer (character tokenization) → Parser (grammar validation) → AST
 //! ```
 //!
-//! Currently only the Lexer stage is implemented. The Parser stage
-//! performs grammar-level validation on the token stream.
+//! Each stage is independently testable. The lexer produces flat token streams;
+//! the parser adds structure via recursive descent.
 
+pub mod ast;
 pub mod lexer;
+pub mod parser;
+
+pub use ast::*;
 pub use lexer::{Lexer, Token, TokenKind};
+pub use parser::Parser;
 
 use jcl_common::Diagnostic;
 
-/// Parses JCL input and returns any diagnostics found.
+/// Parses JCL input into an Abstract Syntax Tree.
 ///
 /// The lexer runs first to tokenize the input, then the parser
-/// validates the token stream.
+/// builds the AST via recursive descent.
 ///
-/// Currently, only lexer diagnostics are returned. Parser-level
-/// validation will be added as the grammar is implemented.
+/// Returns `Ok(JclFile)` on success. Returns `Err(Vec<Diagnostic>)`
+/// when lexical or syntax errors are encountered.
 ///
 /// # Arguments
 ///
@@ -38,27 +43,29 @@ use jcl_common::Diagnostic;
 ///
 /// # Returns
 ///
-/// * `Ok(())` if parsing succeeded with no errors
+/// * `Ok(JclFile)` if parsing succeeded with no errors
 /// * `Err(Vec<Diagnostic>)` if any errors were found
-pub fn parse_jcl(input: &str) -> Result<(), Vec<Diagnostic>> {
+pub fn parse_jcl(input: &str) -> Result<JclFile, Vec<Diagnostic>> {
     if input.is_empty() {
-        return Ok(());
+        return Ok(JclFile {
+            statements: Vec::new(),
+            span: jcl_common::Span::point(0, 1, 1),
+        });
     }
 
-    // Lexer does all tokenization in its constructor
-    let mut lexer = Lexer::new(input);
+    // Phase 1: Lexical analysis
+    let lexer = Lexer::new(input);
+    let lex_diagnostics = lexer.diagnostics().to_vec();
+    let tokens: Vec<Token> = lexer.collect();
 
-    // Consume the token iterator to force full tokenization
-    // (already happens in new(), but this makes it explicit)
-    for _ in lexer.by_ref() {}
-
-    let diagnostics = lexer.diagnostics().to_vec();
-
-    if diagnostics.is_empty() {
-        Ok(())
-    } else {
-        Err(diagnostics)
+    // Check for lexical errors first
+    if !lex_diagnostics.is_empty() {
+        return Err(lex_diagnostics);
     }
+
+    // Phase 2: Syntactic analysis
+    let mut parser = Parser::new(tokens);
+    parser.parse()
 }
 
 #[cfg(test)]
@@ -67,12 +74,17 @@ mod tests {
 
     #[test]
     fn test_parse_empty_input() {
-        assert!(parse_jcl("").is_ok());
+        let result = parse_jcl("");
+        assert!(result.is_ok());
+        assert!(result.unwrap().statements.is_empty());
     }
 
     #[test]
     fn test_parse_valid_jcl() {
-        assert!(parse_jcl("//MYJOB JOB\n//STEP1 EXEC\n").is_ok());
+        let result = parse_jcl("//MYJOB JOB\n//STEP1 EXEC\n");
+        assert!(result.is_ok(), "Expected OK, got errors: {:?}", result.err());
+        let file = result.unwrap();
+        assert_eq!(file.statements.len(), 2);
     }
 
     #[test]
@@ -85,6 +97,26 @@ mod tests {
 
     #[test]
     fn test_parse_comments() {
-        assert!(parse_jcl("//MYJOB JOB\n//* This is a comment\n//STEP1 EXEC PGM=X\n").is_ok());
+        let result =
+            parse_jcl("//MYJOB JOB\n//* This is a comment\n//STEP1 EXEC PGM=X\n");
+        assert!(result.is_ok(), "Expected OK, got errors: {:?}", result.err());
+        let file = result.unwrap();
+        assert_eq!(file.statements.len(), 3);
+    }
+
+    #[test]
+    fn test_job_with_params() {
+        let result = parse_jcl("//MYJOB JOB (ACCT),'Prog',CLASS=A\n");
+        assert!(result.is_ok(), "Expected OK, got: {:?}", result.err());
+        let file = result.unwrap();
+        assert_eq!(file.statements.len(), 1);
+
+        match &file.statements[0] {
+            Statement::Job(job) => {
+                assert_eq!(job.name.as_deref(), Some("MYJOB"));
+                assert_eq!(job.params.len(), 3);
+            }
+            _ => panic!("Expected JOB statement"),
+        }
     }
 }
