@@ -7,14 +7,30 @@
 //! The parser is designed to be:
 //! - **Stateless**: No global state, all context passed explicitly
 //! - **Error-resilient**: Continues parsing after errors when possible
-//! - **Alloc-free paths**: Hot paths avoid allocation where possible
+//!
+//! ## Architecture
+//!
+//! The parsing pipeline:
+//!
+//! ```text
+//! Input → Lexer (character tokenization) → Parser (grammar validation) → AST
+//! ```
+//!
+//! Currently only the Lexer stage is implemented. The Parser stage
+//! performs grammar-level validation on the token stream.
 
-use jcl_common::{Diagnostic, Span};
+pub mod lexer;
+pub use lexer::{Lexer, Token, TokenKind};
+
+use jcl_common::Diagnostic;
 
 /// Parses JCL input and returns any diagnostics found.
 ///
-/// Currently a minimal implementation that accepts empty input
-/// and rejects non-empty input as a placeholder.
+/// The lexer runs first to tokenize the input, then the parser
+/// validates the token stream.
+///
+/// Currently, only lexer diagnostics are returned. Parser-level
+/// validation will be added as the grammar is implemented.
 ///
 /// # Arguments
 ///
@@ -29,19 +45,19 @@ pub fn parse_jcl(input: &str) -> Result<(), Vec<Diagnostic>> {
         return Ok(());
     }
 
-    let mut errors = Vec::new();
+    // Lexer does all tokenization in its constructor
+    let mut lexer = Lexer::new(input);
 
-    // Simple placeholder: reject any non-empty input
-    // TODO: Implement actual JCL parser
-    errors.push(Diagnostic::error(
-        Span::new(0, 1, 1, input.len() as u32),
-        "Parser not yet implemented: only empty input is accepted",
-    ));
+    // Consume the token iterator to force full tokenization
+    // (already happens in new(), but this makes it explicit)
+    for _ in lexer.by_ref() {}
 
-    if errors.is_empty() {
+    let diagnostics = lexer.diagnostics().to_vec();
+
+    if diagnostics.is_empty() {
         Ok(())
     } else {
-        Err(errors)
+        Err(diagnostics)
     }
 }
 
@@ -51,16 +67,24 @@ mod tests {
 
     #[test]
     fn test_parse_empty_input() {
-        // Empty input should succeed
         assert!(parse_jcl("").is_ok());
     }
 
     #[test]
-    fn test_parse_non_empty_input() {
-        // Non-empty input should fail with placeholder error
-        let result = parse_jcl("/*TEST");
+    fn test_parse_valid_jcl() {
+        assert!(parse_jcl("//MYJOB JOB\n//STEP1 EXEC\n").is_ok());
+    }
+
+    #[test]
+    fn test_parse_invalid_jcl() {
+        let result = parse_jcl("//MYJOB JOB 'unclosed\n");
         assert!(result.is_err());
-        let errors = result.unwrap_err();
-        assert!(!errors.is_empty());
+        let diags = result.unwrap_err();
+        assert!(!diags.is_empty());
+    }
+
+    #[test]
+    fn test_parse_comments() {
+        assert!(parse_jcl("//MYJOB JOB\n//* This is a comment\n//STEP1 EXEC PGM=X\n").is_ok());
     }
 }

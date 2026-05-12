@@ -250,8 +250,11 @@ mod tests {
         // Empty input should succeed
         assert!(parse_jcl("").is_ok());
 
-        // Non-empty triggers placeholder diagnostic
-        let result = parse_jcl("//TEST");
+        // Valid JCL input should succeed
+        assert!(parse_jcl("//TEST JOB").is_ok());
+
+        // Unclosed string should produce diagnostics
+        let result = parse_jcl("//TEST JOB 'unclosed\n");
         assert!(result.is_err());
     }
 
@@ -259,8 +262,7 @@ mod tests {
     fn test_error_detection() {
         use jcl_parser::parse_jcl;
 
-        // Any non-empty input currently triggers an error
-        let result = parse_jcl("ERROR");
-        assert!(result.is_err());
+        // Skips non-JCL lines without errors
+        assert!(parse_jcl("some random text").is_ok());
     }
 }
