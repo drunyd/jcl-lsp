@@ -14,3 +14,18 @@ path = "src/main.rs"
 jcl-parser = { path = "../jcl-parser" }
 jcl-analyzer = { path = "../jcl-analyzer" }
 jcl-common = { path = "../jcl-common" }
+
+# Language Server Protocol support
+# - tower-lsp: async LSP server framework with stdio transport
+#   (re-exports lsp-types internally - we use tower_lsp::lsp_types)
+# - runtime-tokio: enables Server struct for stdio transport
+tower-lsp = { version = "0.20", features = ["runtime-tokio"] }
+
+# Tokio runtime (required by tower-lsp runtime-tokio feature)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std"] }
+
+# Logging
+# - tracing: structured logging facade
+# - tracing-subscriber: default logging implementation
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
