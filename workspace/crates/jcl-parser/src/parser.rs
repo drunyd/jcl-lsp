@@ -142,7 +142,7 @@ impl Parser {
                             "Unexpected token '{}' at start of statement",
                             describe_token(&tok)
                         ),
-                    ));
+                    ).with_source("jcl-syntax"));
                     self.synchronize();
                 }
                 None => break,
@@ -169,7 +169,7 @@ impl Parser {
             self.diagnostics.push(Diagnostic::warning(
                 cont.span,
                 "Orphaned continuation line without a preceding statement",
-            ));
+            ).with_source("jcl-syntax"));
             // Try to parse as params (free-form)
             return self.fallback_statement();
         }
@@ -216,7 +216,7 @@ impl Parser {
                         "Expected JCL keyword (JOB, EXEC, DD, SET, PROC, PEND) but found '{}'",
                         desc
                     ),
-                ));
+                ).with_source("jcl-syntax"));
                 // Try to parse parameters anyway for error recovery
                 let params = self.parse_params_until_statement_end();
                 Statement::Job(JobStatement {
@@ -235,7 +235,7 @@ impl Parser {
                 self.diagnostics.push(Diagnostic::error(
                     s,
                     "Unexpected end of input: expected JCL keyword after statement name",
-                ));
+                ).with_source("jcl-syntax"));
                 Statement::Job(JobStatement {
                     name,
                     name_span,
@@ -545,7 +545,7 @@ impl Parser {
                             "Unexpected token '{}' in parameter list",
                             describe_token(&t)
                         ),
-                    ));
+                    ).with_source("jcl-syntax"));
                 }
                 None
             }
@@ -594,7 +594,7 @@ impl Parser {
                         "Expected value after '=' but found '{}'",
                         describe_token(&tok)
                     ),
-                ));
+                ).with_source("jcl-syntax"));
                 None
             }
         }
@@ -621,7 +621,7 @@ impl Parser {
                 self.diagnostics.push(Diagnostic::error(
                     Span::point(0, 0, 0),
                     "Unterminated parenthesized group: missing closing ')'",
-                ));
+                ).with_source("jcl-syntax"));
                 return params;
             }
 

@@ -1,0 +1,7 @@
+//JOB1   JOB
+//JOB2   JOB
+//STEP1   EXEC
+//DD1    DD  DUMMY
+//DD1    DD  OTHER
+// SET VAR=X
+// SET VAR=Y

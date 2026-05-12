@@ -61,6 +61,16 @@ pub enum Severity {
 ///
 /// Diagnostics represent errors, warnings, or other information
 /// generated during parsing or analysis.
+///
+/// ## Source Tracking
+///
+/// Each diagnostic carries a `source` field that identifies which
+/// stage produced it:
+/// - `"jcl-syntax"`: Lexical or syntax errors from the parser
+/// - `"jcl-semantic"`: Semantic issues from the analyzer
+///
+/// This allows editors (via LSP) to filter or style diagnostics
+/// based on their origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Location in source code
@@ -71,6 +81,8 @@ pub struct Diagnostic {
     pub message: String,
     /// Optional error code for filtering/categorization
     pub code: Option<&'static str>,
+    /// Source stage: "jcl-syntax" for parser, "jcl-semantic" for analyzer
+    pub source: &'static str,
 }
 
 impl Diagnostic {
@@ -81,6 +93,7 @@ impl Diagnostic {
             severity: Severity::Error,
             message: message.into(),
             code: None,
+            source: "jcl",
         }
     }
 
@@ -91,7 +104,17 @@ impl Diagnostic {
             severity: Severity::Warning,
             message: message.into(),
             code: None,
+            source: "jcl",
         }
+    }
+
+    /// Sets the source stage for this diagnostic.
+    ///
+    /// Use `"jcl-syntax"` for parser diagnostics and
+    /// `"jcl-semantic"` for analyzer diagnostics.
+    pub fn with_source(mut self, source: &'static str) -> Self {
+        self.source = source;
+        self
     }
 }
 

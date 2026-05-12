@@ -21,29 +21,45 @@
 //!
 //! The LSP layer intentionally delegates to specialized crates:
 //! - Parser logic stays in jcl-parser
-//! - Analysis stays in jcl-analyzer (future)
+//! - Analysis stays in jcl-analyzer
 //! - LSP crate handles only protocol concerns
 //!
 //! This keeps the server maintainable and testable.
+//!
+//! ## Logging Configuration
+//!
+//! Logs are written to stderr (not stdout, which carries LSP protocol messages).
+//! Control logging via the `RUST_LOG` environment variable:
+//!
+//! ```text
+//! RUST_LOG=jcl_lsp=debug   # Verbose LSP-level debugging
+//! RUST_LOG=jcl_lsp=info    # Normal operations (default)
+//! RUST_LOG=jcl_lsp=warn    # Only warnings and errors
+//! RUST_LOG=off             # Disable all logging
+//! ```
 
 use tracing::info;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[tokio::main]
 async fn main() {
-    // Initialize structured logging
-    // Logs go to stderr (not stdout, which is used for LSP protocol)
-    // RUST_LOG environment variable controls log level
-    // Example: RUST_LOG=jcl_lsp=debug cargo run
+    // Initialize structured logging to stderr
+    // (stdout is reserved for LSP JSON-RPC protocol messages)
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,jcl_lsp=info"));
 
     tracing_subscriber::registry()
-        .with(fmt::layer().with_target(true))
+        .with(fmt::layer().with_target(true).with_thread_ids(false))
         .with(filter)
         .init();
 
-    info!("Starting JCL LSP server");
+    let version = env!("CARGO_PKG_VERSION");
+    info!(
+        name = "jcl-lsp",
+        version = %version,
+        transport = "stdio",
+        "Starting JCL LSP server"
+    );
 
     // Create the LSP service with our backend
     let (service, socket) = jcl_lsp::LspService::new(jcl_lsp::Backend::new);
@@ -52,11 +68,13 @@ async fn main() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    // Run the server with stdio transport
-    // This blocks until the client disconnects or shutdown is called
-    tower_lsp::Server::new(stdin, stdout, socket).serve(service).await;
+    // Run the server with stdio transport.
+    // This blocks until the client disconnects or shutdown is called.
+    tower_lsp::Server::new(stdin, stdout, socket)
+        .serve(service)
+        .await;
 
-    info!("JCL LSP server shut down");
+    info!("JCL LSP server shut down gracefully");
 }
 
 #[cfg(test)]

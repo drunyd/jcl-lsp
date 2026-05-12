@@ -428,7 +428,7 @@ impl Lexer {
             self.diagnostics.push(Diagnostic::error(
                 Span::new(start_offset as u32, start_line, start_col, len as u32),
                 "Unterminated string literal: closing quote not found before end of line",
-            ));
+            ).with_source("jcl-syntax"));
         } else {
             self.tokens.push(Token {
                 kind: TokenKind::StringLiteral(value),

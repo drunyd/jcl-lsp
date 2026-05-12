@@ -292,6 +292,7 @@ name = "jcl-analyzer"
 version = "0.1.0"
 dependencies = [
  "jcl-common",
+ "jcl-parser",
 ]
 
 [[package]]

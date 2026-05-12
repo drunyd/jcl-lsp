@@ -1,0 +1,4 @@
+//MYJOB   JOB   CLASS=A
+//STEP1   EXEC
+//STEP2   EXEC
+//DD1     DD    DUMMY
