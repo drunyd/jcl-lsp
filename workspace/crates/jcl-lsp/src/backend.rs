@@ -15,11 +15,13 @@ use std::time::Instant;
 
 use jcl_common as common;
 use tower_lsp::lsp_types::{
-    self as lspt, DiagnosticSeverity, ServerCapabilities,
+    self as lspt, CompletionOptions, DiagnosticSeverity, ServerCapabilities,
     TextDocumentSyncCapability, TextDocumentSyncKind,
 };
 use tower_lsp::{Client, LanguageServer};
 use tracing::{error, info};
+
+use crate::completion;
 
 /// In-memory document storage.
 ///
@@ -196,8 +198,11 @@ impl LanguageServer for Backend {
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(
                     TextDocumentSyncKind::FULL,
                 )),
-                // Explicitly declare no support for these yet
-                completion_provider: None,
+                completion_provider: Some(CompletionOptions {
+                    trigger_characters: Some(vec![" ".to_string()]),
+                    resolve_provider: Some(false),
+                    ..Default::default()
+                }),
                 hover_provider: None,
                 semantic_tokens_provider: None,
                 workspace_symbol_provider: None,
@@ -266,6 +271,56 @@ impl LanguageServer for Backend {
 
         // Re-analyze and publish diagnostics
         self.analyze_and_publish(&uri, &content).await;
+    }
+
+    async fn completion(
+        &self,
+        params: lspt::CompletionParams,
+    ) -> Result<Option<lspt::CompletionResponse>, tower_lsp::jsonrpc::Error> {
+        let uri = &params.text_document_position.text_document.uri;
+        let pos = params.text_document_position.position;
+        let uri_str = uri.as_str();
+
+        info!("Completions requested at {}:{}:{}", uri_str, pos.line, pos.character);
+
+        let source = self
+            .documents
+            .lock()
+            .unwrap()
+            .get(uri)
+            .cloned()
+            .unwrap_or_default();
+
+        if source.is_empty() {
+            return Ok(Some(lspt::CompletionResponse::Array(Vec::new())));
+        }
+
+        let symbols = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            jcl_analyzer::analyze(&source).symbols
+        })) {
+            Ok(syms) => syms,
+            Err(panic_err) => {
+                let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
+                    format!("Parser panic during completion: {s}")
+                } else {
+                    "Parser panic during completion".to_string()
+                };
+                error!("{msg}");
+                Vec::new()
+            }
+        };
+
+        let ctx = completion::CompletionContext {
+            source: &source,
+            line: pos.line,
+            character: pos.character,
+            symbols: &symbols,
+        };
+
+        let items = completion::CompletionEngine::completions(ctx);
+        info!("Returning {} completion(s) for {uri_str}", items.len());
+
+        Ok(Some(lspt::CompletionResponse::Array(items)))
     }
 }
 

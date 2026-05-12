@@ -47,6 +47,7 @@ pub use tower_lsp::{Client, LspService, ClientSocket};
 use tracing::info;
 
 mod backend;
+mod completion;
 
 pub use backend::Backend;
 
