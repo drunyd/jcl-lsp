@@ -48,6 +48,7 @@ use tracing::info;
 
 mod backend;
 mod completion;
+mod semantic_tokens;
 
 pub use backend::Backend;
 

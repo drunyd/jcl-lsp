@@ -15,13 +15,16 @@ use std::time::Instant;
 
 use jcl_common as common;
 use tower_lsp::lsp_types::{
-    self as lspt, CompletionOptions, DiagnosticSeverity, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind,
+    self as lspt, CompletionOptions, DiagnosticSeverity, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensResult, SemanticTokensServerCapabilities,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    WorkDoneProgressOptions,
 };
 use tower_lsp::{Client, LanguageServer};
 use tracing::{error, info};
 
 use crate::completion;
+use crate::semantic_tokens;
 
 /// In-memory document storage.
 ///
@@ -204,7 +207,14 @@ impl LanguageServer for Backend {
                     ..Default::default()
                 }),
                 hover_provider: None,
-                semantic_tokens_provider: None,
+                semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+                    SemanticTokensOptions {
+                        legend: semantic_tokens::legend(),
+                        full: Some(SemanticTokensFullOptions::Bool(true)),
+                        range: None,
+                        work_done_progress_options: WorkDoneProgressOptions::default(),
+                    },
+                )),
                 workspace_symbol_provider: None,
                 document_symbol_provider: None,
                 ..Default::default()
@@ -321,6 +331,49 @@ impl LanguageServer for Backend {
         info!("Returning {} completion(s) for {uri_str}", items.len());
 
         Ok(Some(lspt::CompletionResponse::Array(items)))
+    }
+
+    async fn semantic_tokens_full(
+        &self,
+        params: lspt::SemanticTokensParams,
+    ) -> tower_lsp::jsonrpc::Result<Option<lspt::SemanticTokensResult>> {
+        let uri = &params.text_document.uri;
+        let uri_str = uri.as_str();
+        info!("Semantic tokens requested for {uri_str}");
+
+        let source = self
+            .documents
+            .lock()
+            .unwrap()
+            .get(uri)
+            .cloned()
+            .unwrap_or_default();
+
+        if source.is_empty() {
+            return Ok(Some(SemanticTokensResult::Tokens(
+                lspt::SemanticTokens::default(),
+            )));
+        }
+
+        let tokens = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            semantic_tokens::generate_semantic_tokens(&source)
+        })) {
+            Ok(tokens) => tokens,
+            Err(panic_err) => {
+                let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
+                    format!("Semantic token generation panic: {s}")
+                } else {
+                    "Semantic token generation panic".to_string()
+                };
+                error!("{msg}");
+                lspt::SemanticTokens::default()
+            }
+        };
+
+        let count = tokens.data.len();
+        info!("Returning {count} semantic token(s) for {uri_str}");
+
+        Ok(Some(SemanticTokensResult::Tokens(tokens)))
     }
 }
 
