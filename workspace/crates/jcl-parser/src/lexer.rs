@@ -470,6 +470,16 @@ impl Lexer {
     /// Reads a word (identifier or keyword) from the current position.
     fn read_word(&mut self) -> String {
         let mut word = String::new();
+        // Allow & as prefix for symbolic variables (e.g., &SYSUID, &&TEMP)
+        if self.pos < self.input.len() && self.input[self.pos] == '&' {
+            word.push(self.input[self.pos]);
+            self.advance();
+            // Handle && prefix (temporary data set symbols)
+            if self.pos < self.input.len() && self.input[self.pos] == '&' {
+                word.push(self.input[self.pos]);
+                self.advance();
+            }
+        }
         while self.pos < self.input.len() && is_ident_continue(self.input[self.pos]) {
             word.push(self.input[self.pos]);
             self.advance();
@@ -642,7 +652,13 @@ impl Iterator for Lexer {
 
 /// Returns true if the character can start an identifier.
 fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '_' || c == '$' || c == '#' || c == '@'
+    c.is_ascii_alphabetic()
+        || c.is_ascii_digit()
+        || c == '_'
+        || c == '$'
+        || c == '#'
+        || c == '@'
+        || c == '&'
 }
 
 /// Returns true if the character can continue an identifier.
