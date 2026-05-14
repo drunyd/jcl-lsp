@@ -385,26 +385,15 @@ impl SemanticAnalyzer {
 /// An `AnalysisResult` containing diagnostics and symbols.
 /// The diagnostics may include both syntax and semantic issues.
 pub fn analyze(input: &str) -> AnalysisResult {
-    let mut parser_diags = Vec::new();
+    // Parse the input — always returns the AST even with errors
+    let (file, parse_diags) = jcl_parser::parse_jcl(input);
 
-    let file = match jcl_parser::parse_jcl(input) {
-        Ok(file) => file,
-        Err(diags) => {
-            parser_diags = diags;
-            // Create a minimal JclFile so we can still report semantic
-            // analysis results even with parse errors
-            JclFile {
-                statements: Vec::new(),
-                span: Span::point(0, 1, 1),
-            }
-        }
-    };
-
+    // Run semantic analysis on whatever statements were parsed
     let mut analyzer = SemanticAnalyzer::new();
     let mut result = analyzer.analyze(&file);
 
     // Prepend parse diagnostics to the result
-    let mut all_diagnostics = parser_diags;
+    let mut all_diagnostics = parse_diags;
     all_diagnostics.append(&mut result.diagnostics);
 
     AnalysisResult {
@@ -421,9 +410,11 @@ mod tests {
     // ── Helper functions ────────────────────────────────────
 
     fn parse(input: &str) -> JclFile {
-        jcl_parser::parse_jcl(input).unwrap_or_else(|diags| {
+        let (file, diags) = jcl_parser::parse_jcl(input);
+        if !diags.is_empty() {
             panic!("Parse failed: {:?}", diags);
-        })
+        }
+        file
     }
 
     /// Assert a diagnostic with the given severity and message pattern.
@@ -677,6 +668,22 @@ mod tests {
         let input = "//STEP1 EXEC PGM=X\n//DD1 DD DUMMY\n";
         let result = analyze(input);
         assert_diagnostic(&result.diagnostics, Severity::Warning, "No JOB statement");
+    }
+
+    #[test]
+    fn test_job_after_comments() {
+        let input = "//* ----------------------------------------------------------\n//* SAMPLE ENTERPRISE-STYLE BATCH JOB\n//* ----------------------------------------------------------\n//PAYROLL JOB (ACCT123),'NIGHTLY PAYROLL', \n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+        assert_symbol(&result.symbols, "PAYROLL", SymbolKind::Job);
+    }
+
+    #[test]
+    fn test_job_with_continuation_and_comments() {
+        let input = "//PAYROLL JOB (ACCT123),'NIGHTLY PAYROLL',\n//             CLASS=A,\n//             MSGCLASS=X,\n//             MSGLEVEL=(1,1),\n//             NOTIFY=&SYSUID,\n//             REGION=0M\n//* ----------------------------------------------------------\n//* SAMPLE ENTERPRISE-STYLE BATCH JOB\n//* ----------------------------------------------------------\n//* \n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+        assert_symbol(&result.symbols, "PAYROLL", SymbolKind::Job);
     }
 
     #[test]

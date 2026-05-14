@@ -34,8 +34,11 @@ use jcl_common::Diagnostic;
 /// The lexer runs first to tokenize the input, then the parser
 /// builds the AST via recursive descent.
 ///
-/// Returns `Ok(JclFile)` on success. Returns `Err(Vec<Diagnostic>)`
-/// when lexical or syntax errors are encountered.
+/// Always returns the AST alongside any diagnostics found.
+/// Even when lexical or syntax errors occur, the partially-built
+/// AST is returned so that semantic analysis can still provide
+/// useful results (e.g. finding the JOB statement even when
+/// unsupported constructs like IF/THEN/ENDIF cause parse errors).
 ///
 /// # Arguments
 ///
@@ -43,14 +46,17 @@ use jcl_common::Diagnostic;
 ///
 /// # Returns
 ///
-/// * `Ok(JclFile)` if parsing succeeded with no errors
-/// * `Err(Vec<Diagnostic>)` if any errors were found
-pub fn parse_jcl(input: &str) -> Result<JclFile, Vec<Diagnostic>> {
+/// A tuple of `(JclFile, Vec<Diagnostic>)`. The file contains
+/// whatever statements were successfully parsed.
+pub fn parse_jcl(input: &str) -> (JclFile, Vec<Diagnostic>) {
     if input.is_empty() {
-        return Ok(JclFile {
-            statements: Vec::new(),
-            span: jcl_common::Span::point(0, 1, 1),
-        });
+        return (
+            JclFile {
+                statements: Vec::new(),
+                span: jcl_common::Span::point(0, 1, 1),
+            },
+            Vec::new(),
+        );
     }
 
     // Phase 1: Lexical analysis
@@ -58,14 +64,13 @@ pub fn parse_jcl(input: &str) -> Result<JclFile, Vec<Diagnostic>> {
     let lex_diagnostics = lexer.diagnostics().to_vec();
     let tokens: Vec<Token> = lexer.collect();
 
-    // Check for lexical errors first
-    if !lex_diagnostics.is_empty() {
-        return Err(lex_diagnostics);
-    }
-
     // Phase 2: Syntactic analysis
     let mut parser = Parser::new(tokens);
-    parser.parse()
+    let (file, parse_diags) = parser.parse();
+
+    let mut all_diags = lex_diagnostics;
+    all_diags.extend(parse_diags);
+    (file, all_diags)
 }
 
 #[cfg(test)]
@@ -74,41 +79,38 @@ mod tests {
 
     #[test]
     fn test_parse_empty_input() {
-        let result = parse_jcl("");
-        assert!(result.is_ok());
-        assert!(result.unwrap().statements.is_empty());
+        let (file, diags) = parse_jcl("");
+        assert!(diags.is_empty());
+        assert!(file.statements.is_empty());
     }
 
     #[test]
     fn test_parse_valid_jcl() {
-        let result = parse_jcl("//MYJOB JOB\n//STEP1 EXEC\n");
-        assert!(result.is_ok(), "Expected OK, got errors: {:?}", result.err());
-        let file = result.unwrap();
+        let (file, diags) = parse_jcl("//MYJOB JOB\n//STEP1 EXEC\n");
+        assert!(diags.is_empty(), "Expected no errors, got: {:?}", diags);
         assert_eq!(file.statements.len(), 2);
     }
 
     #[test]
     fn test_parse_invalid_jcl() {
-        let result = parse_jcl("//MYJOB JOB 'unclosed\n");
-        assert!(result.is_err());
-        let diags = result.unwrap_err();
+        let (file, diags) = parse_jcl("//MYJOB JOB 'unclosed\n");
+        // The JOB statement is still parsed from the valid prefix
+        assert_eq!(file.statements.len(), 1);
         assert!(!diags.is_empty());
     }
 
     #[test]
     fn test_parse_comments() {
-        let result =
+        let (file, diags) =
             parse_jcl("//MYJOB JOB\n//* This is a comment\n//STEP1 EXEC PGM=X\n");
-        assert!(result.is_ok(), "Expected OK, got errors: {:?}", result.err());
-        let file = result.unwrap();
+        assert!(diags.is_empty(), "Expected no errors, got: {:?}", diags);
         assert_eq!(file.statements.len(), 3);
     }
 
     #[test]
     fn test_job_with_params() {
-        let result = parse_jcl("//MYJOB JOB (ACCT),'Prog',CLASS=A\n");
-        assert!(result.is_ok(), "Expected OK, got: {:?}", result.err());
-        let file = result.unwrap();
+        let (file, diags) = parse_jcl("//MYJOB JOB (ACCT),'Prog',CLASS=A\n");
+        assert!(diags.is_empty(), "Expected no errors, got: {:?}", diags);
         assert_eq!(file.statements.len(), 1);
 
         match &file.statements[0] {

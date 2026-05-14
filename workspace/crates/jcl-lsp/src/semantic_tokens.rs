@@ -290,13 +290,7 @@ impl TokenCollector {
     fn collect(source: &str) -> Self {
         let mut collector = Self::new(source);
 
-        let file = match jcl_parser::parse_jcl(source) {
-            Ok(file) => file,
-            Err(_) => JclFile {
-                statements: Vec::new(),
-                span: Span::point(0, 1, 1),
-            },
-        };
+        let (file, _diags) = jcl_parser::parse_jcl(source);
 
         for stmt in &file.statements {
             match stmt {
@@ -683,8 +677,9 @@ mod tests {
 
     #[test]
     fn test_malformed_input() {
+        // Malformed input still produces tokens for the valid prefix
         let tokens = tokens_for("//MYJOB JOB 'unclosed\n");
-        assert!(tokens.is_empty(), "Expected no tokens for malformed input");
+        assert!(!tokens.is_empty(), "Expected some tokens from valid prefix of malformed input");
     }
 
     #[test]

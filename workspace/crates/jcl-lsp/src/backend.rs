@@ -431,18 +431,24 @@ mod tests {
     fn test_parse_error_placeholder() {
         use jcl_parser::parse_jcl;
 
-        assert!(parse_jcl("").is_ok());
-        assert!(parse_jcl("//TEST JOB").is_ok());
+        let (file, diags) = parse_jcl("");
+        assert!(diags.is_empty());
+        assert!(file.statements.is_empty());
 
-        let result = parse_jcl("//TEST JOB 'unclosed\n");
-        assert!(result.is_err());
+        let (file, diags) = parse_jcl("//TEST JOB");
+        assert!(diags.is_empty());
+        assert_eq!(file.statements.len(), 1);
+
+        let (_file, diags) = parse_jcl("//TEST JOB 'unclosed\n");
+        assert!(!diags.is_empty());
     }
 
     #[test]
     fn test_error_detection() {
         use jcl_parser::parse_jcl;
 
-        assert!(parse_jcl("some random text").is_ok());
+        let (_file, diags) = parse_jcl("some random text");
+        assert!(diags.is_empty());
     }
 
     #[test]

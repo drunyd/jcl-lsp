@@ -70,10 +70,10 @@ impl Parser {
 
     /// Parses the token stream into a JclFile.
     ///
-    /// Returns `Ok(JclFile)` when no errors occurred. Returns
-    /// `Err(diagnostics)` when at least one error was found.
-    /// The AST is still built for diagnostics even in the error case.
-    pub fn parse(&mut self) -> Result<JclFile, Vec<Diagnostic>> {
+    /// Always returns the AST alongside any diagnostics found.
+    /// The AST is built even in the error case so that semantic
+    /// analysis can still extract symbols and provide partial results.
+    pub fn parse(&mut self) -> (JclFile, Vec<Diagnostic>) {
         let start_span = self.peek().map(|t| t.span).unwrap_or(Span::point(0, 0, 0));
         let statements = self.parse_statements();
         let end_span = self
@@ -98,11 +98,8 @@ impl Parser {
             span: file_span,
         };
 
-        if self.diagnostics.is_empty() {
-            Ok(file)
-        } else {
-            Err(std::mem::take(&mut self.diagnostics))
-        }
+        let diags = std::mem::take(&mut self.diagnostics);
+        (file, diags)
     }
 
     // ── Top-level statement parsing ──────────────────────────
@@ -828,24 +825,10 @@ mod tests {
         let tokens: Vec<Token> = lexer.by_ref().collect();
 
         let mut parser = Parser::new(tokens);
-        match parser.parse() {
-            Ok(file) => {
-                let mut all_diags = lex_diags;
-                all_diags.extend(parser.diagnostics);
-                (file, all_diags)
-            }
-            Err(mut diags) => {
-                let mut all_diags = lex_diags;
-                all_diags.append(&mut diags);
-                (
-                    JclFile {
-                        statements: Vec::new(),
-                        span: Span::point(0, 1, 1),
-                    },
-                    all_diags,
-                )
-            }
-        }
+        let (file, parse_diags) = parser.parse();
+        let mut all_diags = lex_diags;
+        all_diags.extend(parse_diags);
+        (file, all_diags)
     }
 
     /// Helper: parse and expect success with no diagnostics
@@ -859,13 +842,16 @@ mod tests {
         file
     }
 
-    /// Helper: parse and expect at least one diagnostic
-    fn parse_err(input: &str) -> Vec<Diagnostic> {
+    /// Helper: parse and expect at least one diagnostic.
+    /// Still returns the parsed file for analysis.
+    fn parse_err(input: &str) -> (JclFile, Vec<Diagnostic>) {
         let (file, diags) = parse(input);
-        if !diags.is_empty() {
-            return diags;
-        }
-        panic!("Expected error but parsing succeeded: {:?}", file);
+        assert!(
+            !diags.is_empty(),
+            "Expected error but parsing succeeded: {:?}",
+            file
+        );
+        (file, diags)
     }
 
     fn stmt_params(stmt: &Statement) -> &[Parameter] {
@@ -1211,19 +1197,17 @@ mod tests {
         let tokens: Vec<Token> = lexer.collect();
         let mut parser = Parser::new(tokens);
 
-        match parser.parse() {
-            Ok(file) => {
-                // Should have parsed the job with params from both lines
-                assert_eq!(file.statements.len(), 1);
-                assert_job(&file.statements[0], Some("MYJOB"), 2);
-                let params = stmt_params(&file.statements[0]);
-                assert_keyword_param(&params[0], "CLASS", Some("A"));
-            }
-            Err(diags) => {
-                // Continuation detection is heuristic-based; allow continuation
-                // to not always be recognized
-                println!("Diagnostics (continuation test): {:?}", diags);
-            }
+        let (file, diags) = parser.parse();
+        if diags.is_empty() {
+            // Should have parsed the job with params from both lines
+            assert_eq!(file.statements.len(), 1);
+            assert_job(&file.statements[0], Some("MYJOB"), 2);
+            let params = stmt_params(&file.statements[0]);
+            assert_keyword_param(&params[0], "CLASS", Some("A"));
+        } else {
+            // Continuation detection is heuristic-based; allow continuation
+            // to not always be recognized
+            println!("Diagnostics (continuation test): {:?}", diags);
         }
     }
 
@@ -1231,7 +1215,7 @@ mod tests {
 
     #[test]
     fn test_unknown_keyword_diagnostic() {
-        let diags = parse_err("//TEST UNKNOWN abc\n");
+        let (_file, diags) = parse_err("//TEST UNKNOWN abc\n");
         assert!(!diags.is_empty(), "Expected diagnostics for unknown keyword");
         let has_expected = diags.iter().any(|d| d.message.contains("JCL keyword"));
         assert!(has_expected, "Expected 'JCL keyword' error message");
@@ -1239,13 +1223,13 @@ mod tests {
 
     #[test]
     fn test_missing_keyword() {
-        let diags = parse_err("//TEST\n");
+        let (_file, diags) = parse_err("//TEST\n");
         assert!(!diags.is_empty(), "Expected diagnostics for missing keyword");
     }
 
     #[test]
     fn test_unterminated_string_diagnostic() {
-        let diags = parse_err("//TEST JOB 'unclosed\n");
+        let (_file, diags) = parse_err("//TEST JOB 'unclosed\n");
         assert!(
             !diags.is_empty(),
             "Expected diagnostics for unterminated string"
@@ -1254,7 +1238,7 @@ mod tests {
 
     #[test]
     fn test_missing_value_after_equals() {
-        let diags = parse_err("//TEST JOB CLASS=\n");
+        let (_file, diags) = parse_err("//TEST JOB CLASS=\n");
         assert!(!diags.is_empty(), "Expected diagnostics for missing value");
     }
 
@@ -1266,15 +1250,10 @@ mod tests {
         let tokens: Vec<Token> = lexer.collect();
         let mut parser = Parser::new(tokens);
 
-        match parser.parse() {
-            Ok(file) => {
-                // Even with error, we should have parsed both statements
-                assert_eq!(file.statements.len(), 2, "Should parse both statements");
-            }
-            Err(diags) => {
-                assert!(!diags.is_empty(), "Should have diagnostics");
-            }
-        }
+        let (file, diags) = parser.parse();
+        // Even with error, we should have parsed both statements
+        assert_eq!(file.statements.len(), 2, "Should parse both statements");
+        assert!(!diags.is_empty(), "Should have diagnostics");
     }
 
     #[test]
@@ -1284,15 +1263,11 @@ mod tests {
         let tokens: Vec<Token> = lexer.collect();
         let mut parser = Parser::new(tokens);
 
-        match parser.parse() {
-            Ok(file) => {
-                assert_eq!(file.statements.len(), 1);
-                assert_dd(&file.statements[0], Some("DD1"), 0);
-            }
-            Err(diags) => {
-                // Allow non-critical diagnostics
-                println!("Inline data diags: {:?}", diags);
-            }
+        let (file, diags) = parser.parse();
+        assert_eq!(file.statements.len(), 1);
+        assert_dd(&file.statements[0], Some("DD1"), 0);
+        if !diags.is_empty() {
+            println!("Inline data diags: {:?}", diags);
         }
     }
 
