@@ -46,6 +46,21 @@ impl Span {
             length: 0,
         }
     }
+
+    /// Returns true if the given (1-based line, 1-based column) position
+    /// falls within this span.
+    ///
+    /// This is a single-line containment check — it correctly handles
+    /// single-line spans (the common case for JCL tokens). For multi-line
+    /// spans, use offset-based comparison instead.
+    ///
+    /// Position is inclusive on the left, exclusive on the right:
+    /// `column ∈ [self.column, self.column + self.length)`.
+    pub fn contains(&self, line: u32, column: u32) -> bool {
+        self.line == line
+            && self.column <= column
+            && column < self.column + self.length
+    }
 }
 
 /// Severity level for diagnostics.

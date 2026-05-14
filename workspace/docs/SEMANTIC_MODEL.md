@@ -564,3 +564,32 @@ ALWAYS:
 * preserve deterministic classification
 * prefer readability over abstraction complexity
 * document semantic category decisions
+
+# Semantic Entity Resolution
+
+Semantic entities must support:
+- source range tracking
+- cursor-position lookup
+- future symbol navigation features
+
+Each semantic entity should retain:
+- semantic category
+- source span
+- optional metadata
+
+Semantic entities are intended for reuse across:
+- semantic highlighting
+- hover
+- references
+- rename
+- go-to-definition
+- workspace indexing
+
+Resolution should derive from:
+- AST
+- semantic analyzer structures
+
+NOT from:
+- regex-only scanning
+- editor-specific APIs
+- transport-layer logic

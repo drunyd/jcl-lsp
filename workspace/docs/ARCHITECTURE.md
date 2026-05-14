@@ -536,3 +536,81 @@ ALWAYS:
 * prefer deterministic behavior
 * prioritize maintainability
 * keep transport thin
+
+# Semantic Entity Resolution Layer
+
+The semantic analyzer owns semantic entity extraction and resolution.
+
+Responsibilities include:
+- semantic entity collection
+- source span association
+- semantic indexing
+- position-based semantic lookup
+
+This layer exists to support:
+- hover
+- references
+- rename
+- go-to-definition
+- workspace symbol indexing
+
+The semantic resolver must:
+- remain editor-agnostic
+- remain transport-agnostic
+- derive entities from AST/analyzer structures
+- avoid regex-only text scanning
+
+LSP transport layers may query semantic entities,
+but must not implement semantic resolution logic themselves.
+
+# Hover Transport Layer
+
+The LSP backend is responsible for:
+
+- receiving hover requests
+- converting editor positions into analyzer queries
+- rendering HoverContent into LSP-compatible output
+
+The backend must NOT:
+
+- implement semantic hover logic
+- contain semantic documentation knowledge (keyword docs, parameter docs, program docs)
+- classify semantic entities itself (e.g., determine that a JOB keyword is a keyword)
+
+Hover semantic knowledge belongs to the analyzer/domain layer.
+
+## Data Flow
+
+```text
+Editor (cursor position)
+    ↓
+LSP Backend (textDocument/hover)
+    ↓
+1. Convert 0-based LSP position → 1-based analyzer position
+2. Call AnalysisResult::resolve_at_position(line, col)
+    ↓
+SemanticEntity
+    ↓
+3. Call HoverProvider::hover_for_entity(entity)
+    ↓
+HoverContent (plain strings, no markdown, no LSP types)
+    ↓
+4. Render HoverContent to markdown
+5. Build lsp_types::Hover response
+    ↓
+Editor (hover popup)
+```
+
+## Why This Separation
+
+Keeping hover semantic knowledge in the analyzer layer:
+
+- prevents duplication of documentation across tools (LSP, CLI, web)
+- keeps documentation derivable from entities without LSP infrastructure
+- makes documentation testable without running an LSP server
+- allows reuse in non-LSP contexts (CLI explanations, batch docs)
+- prevents architecture drift as documentation grows
+
+Future additions to hover content (IBM doc links, enterprise annotations,
+dataset metadata) must follow this same layer separation:
+semantic content in analyzer, rendering in transport.

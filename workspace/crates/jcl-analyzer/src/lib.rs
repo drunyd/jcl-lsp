@@ -2,6 +2,7 @@
 //!
 //! Performs semantic analysis on parsed JCL:
 //! - Symbol extraction (job names, step names, DD names, variables)
+//! - Semantic entity resolution for hover/references/navigation
 //! - Validation rules (single JOB, JOB ordering, EXEC requirements, name uniqueness)
 //! - Diagnostic generation with severity levels
 //!
@@ -11,7 +12,7 @@
 //! pipeline architecture:
 //!
 //! ```text
-//! Input → Lexer → Parser → Analyzer → Diagnostics + Symbols
+//! Input → Lexer → Parser → Analyzer → Diagnostics + Symbols + Entities
 //! ```
 //!
 //! Each stage has a single responsibility:
@@ -35,7 +36,7 @@
 //! The analyzer is designed for incremental enrichment:
 //!
 //! - **Phase 1 (current)**: Statement ordering, name uniqueness, basic
-//!   parameter validation.
+//!   parameter validation, symbol extraction, entity resolution.
 //! - **Phase 2 (future)**: Symbolic variable resolution (`&VAR` → value),
 //!   cross-statement reference validation.
 //! - **Phase 3 (future)**: JES-specific validation, dataset existence checks,
@@ -74,6 +75,11 @@ use std::collections::HashMap;
 use jcl_common::{Diagnostic, Span};
 use jcl_parser::ast::*;
 
+pub mod entity;
+pub mod hover;
+
+use entity::{extract_symbolic_variables, EntityInfo, SemanticEntity};
+
 /// Kinds of JCL symbols discovered during semantic analysis.
 ///
 /// Each variant represents a named entity that can be referenced
@@ -108,14 +114,18 @@ pub struct Symbol {
 
 /// The result of semantic analysis.
 ///
-/// Contains all diagnostics and symbols discovered during analysis.
-/// The diagnostics are accumulated across all validation passes.
+/// Contains diagnostics, symbols, and semantic entities discovered
+/// during analysis. The diagnostics are accumulated across all
+/// validation passes. Entities enable position-based resolution
+/// for editor features like hover, go-to-definition, and references.
 #[derive(Debug, Clone)]
 pub struct AnalysisResult {
     /// Semantic diagnostics (errors and warnings about program meaning)
     pub diagnostics: Vec<Diagnostic>,
     /// Discovered symbols (jobs, steps, DDs, variables)
     pub symbols: Vec<Symbol>,
+    /// Semantic entities for position-based resolution
+    pub entities: Vec<SemanticEntity>,
 }
 
 impl AnalysisResult {
@@ -124,6 +134,29 @@ impl AnalysisResult {
     /// Use this to quickly determine if analysis found any issues.
     pub fn is_clean(&self) -> bool {
         self.diagnostics.is_empty()
+    }
+
+    /// Resolves the semantic entity at the given source position.
+    ///
+    /// Uses (1-based line, 1-based column) to match the `Span` convention.
+    /// The LSP layer should convert 0-based positions before calling.
+    ///
+    /// Returns the entity whose span contains the position, or `None`
+    /// if no entity exists at that position.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let result = jcl_analyzer::analyze("//PAYROLL JOB CLASS=A");
+    /// // Cursor on 'PAYROLL' (line 1, columns 3-8)
+    /// if let Some(entity) = result.resolve_at_position(1, 4) {
+    ///     assert_eq!(entity.name(), "PAYROLL");
+    /// }
+    /// ```
+    pub fn resolve_at_position(&self, line: u32, column: u32) -> Option<&SemanticEntity> {
+        self.entities
+            .iter()
+            .find(|e| e.span().contains(line, column))
     }
 }
 
@@ -145,6 +178,8 @@ impl AnalysisResult {
 /// 4. **SET validation**: Detects duplicate symbolic variable definitions.
 /// 5. **Symbol extraction**: Collects all named entities for reference
 ///    tracking and code intelligence features.
+/// 6. **Entity extraction**: Collects semantic entities for position-based
+///    resolution (hover, go-to-definition, references, rename).
 ///
 /// # Thread Safety
 ///
@@ -155,6 +190,7 @@ impl AnalysisResult {
 pub struct SemanticAnalyzer {
     diagnostics: Vec<Diagnostic>,
     symbols: Vec<Symbol>,
+    entities: Vec<SemanticEntity>,
     found_job: bool,
     job_span: Option<Span>,
     saw_procedural_stmt: bool,
@@ -177,6 +213,7 @@ impl SemanticAnalyzer {
         Self {
             diagnostics: Vec::new(),
             symbols: Vec::new(),
+            entities: Vec::new(),
             found_job: false,
             job_span: None,
             saw_procedural_stmt: false,
@@ -188,8 +225,8 @@ impl SemanticAnalyzer {
     /// Analyzes a parsed JCL file and returns the result.
     ///
     /// This method runs all validation passes over the AST, accumulating
-    /// diagnostics and extracting symbols. Internal state is reset at
-    /// the end so the analyzer can be reused.
+    /// diagnostics and extracting symbols and semantic entities.
+    /// Internal state is reset at the end so the analyzer can be reused.
     ///
     /// # Arguments
     ///
@@ -197,7 +234,7 @@ impl SemanticAnalyzer {
     ///
     /// # Returns
     ///
-    /// An `AnalysisResult` containing all diagnostics and symbols.
+    /// An `AnalysisResult` containing all diagnostics, symbols, and entities.
     /// The result is always returned — analysis doesn't fail, it
     /// accumulates diagnostics for the caller to inspect.
     pub fn analyze(&mut self, file: &JclFile) -> AnalysisResult {
@@ -222,6 +259,7 @@ impl SemanticAnalyzer {
         let result = AnalysisResult {
             diagnostics: std::mem::take(&mut self.diagnostics),
             symbols: std::mem::take(&mut self.symbols),
+            entities: std::mem::take(&mut self.entities),
         };
 
         // Reset internal state for potential reuse
@@ -234,11 +272,17 @@ impl SemanticAnalyzer {
         result
     }
 
-    /// Validates a JOB statement.
+    /// Validates a JOB statement and extracts its entities.
     ///
     /// Rules:
     /// - Only one JOB statement is allowed per file.
     /// - JOB must appear before any EXEC or DD statements.
+    ///
+    /// Entities extracted:
+    /// - `JobName`: the job name identifier
+    /// - `Keyword`: the JOB keyword
+    /// - `Parameter`: each keyword parameter name in the operands
+    /// - `SymbolicVariable`: any `&`-prefixed variable in parameter values
     fn visit_job(&mut self, job: &JobStatement) {
         if self.found_job {
             self.diagnostics.push(Diagnostic::error(
@@ -258,33 +302,68 @@ impl SemanticAnalyzer {
         self.found_job = true;
         self.job_span = Some(job.keyword_span);
 
+        // Extract JobName entity
         if let Some(ref name) = job.name {
+            let span = job.name_span.unwrap_or(job.keyword_span);
             self.symbols.push(Symbol {
                 name: name.clone(),
                 kind: SymbolKind::Job,
-                span: job.name_span.unwrap_or(job.keyword_span),
+                span,
             });
+            self.entities.push(SemanticEntity::JobName(EntityInfo::new(
+                span,
+                name.clone(),
+            )));
         }
+
+        // Extract Keyword entity for JOB
+        self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+            job.keyword_span,
+            "JOB",
+        )));
+
+        // Extract parameter entities
+        self.extract_param_entities(&job.params);
     }
 
-    /// Validates an EXEC statement.
+    /// Validates an EXEC statement and extracts its entities.
     ///
     /// Rules:
     /// - An EXEC must specify PGM=, PROC=, or have a positional
     ///   procedure name parameter.
     /// - Step names are tracked as symbols.
+    ///
+    /// Entities extracted:
+    /// - `StepName`: the step name identifier
+    /// - `Keyword`: the EXEC keyword
+    /// - `Parameter`: each keyword parameter name
+    /// - `Program`: any PGM= or PROC= value
+    /// - `SymbolicVariable`: any `&`-prefixed variable in parameter values
     fn visit_exec(&mut self, exec: &ExecStatement) {
         self.saw_procedural_stmt = true;
 
+        // Extract StepName entity
         if let Some(ref name) = exec.name {
+            let span = exec.name_span.unwrap_or(exec.keyword_span);
             self.symbols.push(Symbol {
                 name: name.clone(),
                 kind: SymbolKind::Step,
-                span: exec.name_span.unwrap_or(exec.keyword_span),
+                span,
             });
+            self.entities.push(SemanticEntity::StepName(EntityInfo::new(
+                span,
+                name.clone(),
+            )));
         }
 
+        // Extract Keyword entity for EXEC
+        self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+            exec.keyword_span,
+            "EXEC",
+        )));
+
         self.validate_exec_params(exec);
+        self.extract_exec_param_entities(&exec.params);
 
         self.step_dd_names.clear();
     }
@@ -306,20 +385,92 @@ impl SemanticAnalyzer {
         }
     }
 
-    /// Validates a DD statement.
+    /// Extracts entities from EXEC parameters, with special handling
+    /// for PGM=/PROC= values as Program entities.
+    fn extract_exec_param_entities(&mut self, params: &[Parameter]) {
+        for param in params {
+            match param {
+                Parameter::Keyword(kw) => {
+                    // Extract Parameter entity for the keyword name
+                    let kw_span = Span::new(
+                        kw.span.offset,
+                        kw.span.line,
+                        kw.span.column,
+                        kw.keyword.len() as u32,
+                    );
+                    self.entities.push(SemanticEntity::Parameter(EntityInfo::new(
+                        kw_span,
+                        &kw.keyword,
+                    )));
+
+                    // Extract value entities
+                    if let Some(ref value) = kw.value {
+                        if kw.keyword == "PGM" || kw.keyword == "PROC" {
+                            // PGM=/PROC= values are Program entities
+                            self.extract_program_value(value);
+                        } else {
+                            self.extract_value_symbolics(value);
+                        }
+                    }
+                }
+                Parameter::Positional(pos) => {
+                    // In EXEC, positional params are procedure names
+                    if let Value::Identifier(ref text, id_span) = pos.value {
+                        self.entities.push(SemanticEntity::Program(EntityInfo::new(
+                            id_span,
+                            text.clone(),
+                        )));
+                    }
+                }
+                Parameter::Group(sub, _) => {
+                    self.extract_exec_param_entities(sub);
+                }
+            }
+        }
+    }
+
+    /// Extracts a Program entity from a value, or falls back to symbolic extraction.
+    fn extract_program_value(&mut self, value: &Value) {
+        match value {
+            Value::Identifier(text, span) => {
+                self.entities.push(SemanticEntity::Program(EntityInfo::new(
+                    *span,
+                    text.clone(),
+                )));
+            }
+            Value::String(_, _) => {}
+            Value::Group(sub, _) => {
+                self.extract_exec_param_entities(sub);
+            }
+        }
+    }
+
+    /// Validates a DD statement and extracts its entities.
     ///
     /// Rules:
     /// - DD names must be unique within the same logical step.
     /// - DD names are tracked as symbols.
+    ///
+    /// Entities extracted:
+    /// - `DdName`: the DD name identifier
+    /// - `Keyword`: the DD keyword
+    /// - `Parameter`: each keyword parameter name
+    /// - `SymbolicVariable`: any `&`-prefixed variable in parameter values
     fn visit_dd(&mut self, dd: &DdStatement) {
         self.saw_procedural_stmt = true;
 
+        // Extract DdName entity
         if let Some(ref name) = dd.name {
+            let span = dd.name_span.unwrap_or(dd.keyword_span);
             self.symbols.push(Symbol {
                 name: name.clone(),
                 kind: SymbolKind::DD,
-                span: dd.name_span.unwrap_or(dd.keyword_span),
+                span,
             });
+            self.entities.push(SemanticEntity::DdName(EntityInfo::new(
+                span,
+                name.clone(),
+            )));
 
             if let Some(_prev_span) = self.step_dd_names.get(name) {
                 self.diagnostics.push(Diagnostic::error(
@@ -334,9 +485,22 @@ impl SemanticAnalyzer {
                     .insert(name.clone(), dd.name_span.unwrap_or(dd.keyword_span));
             }
         }
+
+        // Extract Keyword entity for DD (if not inline data — inline data
+        // start doesn't have a DD keyword entity in the same position)
+        if !dd.inline_data {
+            self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+                dd.keyword_span,
+                "DD",
+            )));
+
+            // Extract parameter entities
+            self.extract_param_entities(&dd.params);
+        }
     }
 
-    /// Validates an IF/THEN/ELSE/ENDIF control flow statement.
+    /// Validates an IF/THEN/ELSE/ENDIF control flow statement
+    /// and extracts its entities.
     ///
     /// Rules:
     /// - IF condition references should validate step names exist
@@ -344,8 +508,24 @@ impl SemanticAnalyzer {
     ///    previously defined step symbols).
     /// - Statements within THEN/ELSE bodies are visited recursively
     ///    for symbol extraction and validation.
+    ///
+    /// Entities extracted:
+    /// - `Keyword`: IF, THEN, ELSE (if present), ENDIF
+    /// - Recursively: entities from THEN/ELSE body statements
     fn visit_if(&mut self, if_stmt: &IfStatement) {
         self.saw_procedural_stmt = true;
+
+        // Extract Keyword entity for IF
+        self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+            if_stmt.keyword_span,
+            "IF",
+        )));
+
+        // Extract Keyword entity for THEN
+        self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+            if_stmt.then_span,
+            "THEN",
+        )));
 
         // Extract step name references from condition if possible
         self.validate_condition_step_refs(&if_stmt.condition);
@@ -356,15 +536,28 @@ impl SemanticAnalyzer {
         }
 
         // Visit ELSE body statements if present
+        if let Some(else_span) = if_stmt.else_span {
+            // Extract Keyword entity for ELSE
+            self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+                else_span,
+                "ELSE",
+            )));
+        }
         if let Some(else_body) = &if_stmt.else_body {
             for stmt in else_body {
                 self.visit_block_statement(stmt);
             }
         }
+
+        // Extract Keyword entity for ENDIF
+        self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+            if_stmt.endif_span,
+            "ENDIF",
+        )));
     }
 
     /// Visits a statement found inside an IF block.
-    /// Extracts symbols and validates as normal, using the same
+    /// Extracts symbols, entities, and validates as normal, using the same
     /// visitor methods as top-level statements.
     fn visit_block_statement(&mut self, stmt: &Statement) {
         match stmt {
@@ -391,12 +584,23 @@ impl SemanticAnalyzer {
         // condition parsing will be added incrementally.
     }
 
-    /// Validates a SET statement.
+    /// Validates a SET statement and extracts its entities.
     ///
     /// Rules:
     /// - Symbolic variables should not be defined more than once.
     /// - Variable names are tracked as symbols.
+    ///
+    /// Entities extracted:
+    /// - `Keyword`: the SET keyword
+    /// - `Parameter`: each SET variable name (keyword portion)
+    /// - `SymbolicVariable`: any `&`-prefixed variable in values
     fn visit_set(&mut self, set: &SetStatement) {
+        // Extract Keyword entity for SET
+        self.entities.push(SemanticEntity::Keyword(EntityInfo::new(
+            set.keyword_span,
+            "SET",
+        )));
+
         for param in &set.params {
             if let Parameter::Keyword(kw) = param {
                 self.symbols.push(Symbol {
@@ -404,6 +608,23 @@ impl SemanticAnalyzer {
                     kind: SymbolKind::Set,
                     span: kw.span,
                 });
+
+                // Extract Parameter entity for the SET variable name
+                let kw_span = Span::new(
+                    kw.span.offset,
+                    kw.span.line,
+                    kw.span.column,
+                    kw.keyword.len() as u32,
+                );
+                self.entities.push(SemanticEntity::Parameter(EntityInfo::new(
+                    kw_span,
+                    &kw.keyword,
+                )));
+
+                // Extract symbolic variables from value
+                if let Some(ref value) = kw.value {
+                    self.extract_value_symbolics(value);
+                }
 
                 if let Some(prev_span) = self.set_vars.get(&kw.keyword) {
                     self.diagnostics.push(Diagnostic::warning(
@@ -417,6 +638,55 @@ impl SemanticAnalyzer {
                 } else {
                     self.set_vars.insert(kw.keyword.clone(), kw.span);
                 }
+            }
+        }
+    }
+
+    // ── Entity extraction helpers ────────────────────────────
+
+    /// Extracts entities from general statement parameters.
+    /// Adds `Parameter` entities for keyword names and
+    /// `SymbolicVariable` entities for `&`-prefixed values.
+    fn extract_param_entities(&mut self, params: &[Parameter]) {
+        for param in params {
+            match param {
+                Parameter::Keyword(kw) => {
+                    // Compute span for just the keyword portion
+                    let kw_span = Span::new(
+                        kw.span.offset,
+                        kw.span.line,
+                        kw.span.column,
+                        kw.keyword.len() as u32,
+                    );
+                    self.entities.push(SemanticEntity::Parameter(EntityInfo::new(
+                        kw_span,
+                        &kw.keyword,
+                    )));
+
+                    // Extract symbolic variables from value
+                    if let Some(ref value) = kw.value {
+                        self.extract_value_symbolics(value);
+                    }
+                }
+                Parameter::Positional(pos) => {
+                    self.extract_value_symbolics(&pos.value);
+                }
+                Parameter::Group(sub, _) => {
+                    self.extract_param_entities(sub);
+                }
+            }
+        }
+    }
+
+    /// Extracts `SymbolicVariable` entities from a value.
+    fn extract_value_symbolics(&mut self, value: &Value) {
+        match value {
+            Value::Identifier(text, span) => {
+                extract_symbolic_variables(text, span, &mut self.entities);
+            }
+            Value::String(_, _) => {}
+            Value::Group(sub, _) => {
+                self.extract_param_entities(sub);
             }
         }
     }
@@ -455,6 +725,7 @@ pub fn analyze(input: &str) -> AnalysisResult {
     AnalysisResult {
         diagnostics: all_diagnostics,
         symbols: result.symbols,
+        entities: result.entities,
     }
 }
 
@@ -848,5 +1119,165 @@ mod tests {
             Severity::Warning,
             "EXEC statement does not specify",
         );
+    }
+
+    // ── Entity resolution ──────────────────────────────────
+
+    /// Asserts that resolve_at_position returns an entity matching the
+    /// expected variant and name at the given position.
+    fn assert_entity(
+        result: &AnalysisResult,
+        line: u32,
+        col: u32,
+        kind: &str,
+        name: &str,
+    ) {
+        let entity = result
+            .resolve_at_position(line, col)
+            .unwrap_or_else(|| panic!("No entity at ({line},{col})"));
+        let found_kind = match entity {
+            SemanticEntity::JobName(_) => "JobName",
+            SemanticEntity::StepName(_) => "StepName",
+            SemanticEntity::DdName(_) => "DdName",
+            SemanticEntity::Parameter(_) => "Parameter",
+            SemanticEntity::Program(_) => "Program",
+            SemanticEntity::SymbolicVariable(_) => "SymbolicVariable",
+            SemanticEntity::Keyword(_) => "Keyword",
+        };
+        assert_eq!(
+            found_kind, kind,
+            "Expected {kind} at ({line},{col}), got {found_kind}"
+        );
+        assert_eq!(entity.name(), name);
+    }
+
+    fn assert_no_entity(result: &AnalysisResult, line: u32, col: u32) {
+        assert!(
+            result.resolve_at_position(line, col).is_none(),
+            "Expected no entity at ({line},{col})"
+        );
+    }
+
+    #[test]
+    fn test_entity_resolution_basic() {
+        let input = "//PAYROLL JOB CLASS=A\n//STEP01 EXEC PGM=IEFBR14\n//SYSUT1 DD DSN=INPUT.FILE\n";
+        let result = analyze(input);
+        // //PAYROLL JOB CLASS=A  (line 1)
+        assert_entity(&result, 1, 4, "JobName", "PAYROLL");
+        assert_entity(&result, 1, 11, "Keyword", "JOB");
+        assert_entity(&result, 1, 16, "Parameter", "CLASS");
+
+        // //STEP01 EXEC PGM=IEFBR14  (line 2)
+        assert_entity(&result, 2, 4, "StepName", "STEP01");
+        assert_entity(&result, 2, 11, "Keyword", "EXEC");
+        assert_entity(&result, 2, 15, "Parameter", "PGM");
+        assert_entity(&result, 2, 20, "Program", "IEFBR14");
+
+        // //SYSUT1 DD DSN=INPUT.FILE  (line 3)
+        assert_entity(&result, 3, 4, "DdName", "SYSUT1");
+        assert_entity(&result, 3, 10, "Keyword", "DD");
+        assert_entity(&result, 3, 14, "Parameter", "DSN");
+    }
+
+    #[test]
+    fn test_entity_resolution_outside_range() {
+        let input = "//PAYROLL JOB CLASS=A\n//STEP01 EXEC PGM=IEFBR14\n//SYSUT1 DD DSN=INPUT.FILE\n";
+        let result = analyze(input);
+
+        // Positions with no entity: before first line, after last char
+        assert_no_entity(&result, 0, 1);
+        assert_no_entity(&result, 100, 1);
+        assert_no_entity(&result, 1, 22);
+    }
+
+    #[test]
+    fn test_entity_resolution_symbolic_variables() {
+        let input = "//MYJOB JOB NOTIFY=&SYSUID\n//STEP1 EXEC PGM=IEFBR14\n//DD1 DD DSN=&ENV..DATA\n";
+        let result = analyze(input);
+
+        // &SYSUID on line 1 — col 20 is inside &SYSUID (0-based col 19, len 7)
+        assert_entity(&result, 1, 20, "SymbolicVariable", "&SYSUID");
+
+        // &ENV on line 3 — dot stops the variable name
+        assert_entity(&result, 3, 14, "SymbolicVariable", "&ENV");
+    }
+
+    #[test]
+    fn test_entity_resolution_if_then_else_endif() {
+        let input =
+            "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (RC > 4) THEN\n//STEP2 EXEC PGM=Y\n// ELSE\n//STEP3 EXEC PGM=Z\n// ENDIF\n";
+        let result = analyze(input);
+
+        assert_entity(&result, 3, 4, "Keyword", "IF");
+        assert_entity(&result, 3, 17, "Keyword", "THEN");
+        assert_entity(&result, 5, 4, "Keyword", "ELSE");
+        assert_entity(&result, 7, 4, "Keyword", "ENDIF");
+
+        // Entities inside THEN body are also resolvable
+        assert_entity(&result, 4, 4, "StepName", "STEP2");
+
+        // Entities inside ELSE body are also resolvable
+        assert_entity(&result, 6, 4, "StepName", "STEP3");
+    }
+
+    #[test]
+    fn test_entity_resolution_with_comments() {
+        let input = "//MYJOB JOB\n//* this is a comment\n//STEP1 EXEC PGM=X\n";
+        let result = analyze(input);
+
+        // Job name is resolvable
+        assert_entity(&result, 1, 4, "JobName", "MYJOB");
+
+        // Comment line has no entities
+        assert_no_entity(&result, 2, 4);
+
+        // Step after comment is resolvable
+        assert_entity(&result, 3, 4, "StepName", "STEP1");
+    }
+
+    #[test]
+    fn test_entity_resolution_with_continuation() {
+        let input = "//MYJOB JOB CLASS=A,\n//             MSGCLASS=X\n//STEP1 EXEC PGM=IEFBR14\n";
+        let result = analyze(input);
+
+        // JOB name still resolvable (line 1)
+        assert_entity(&result, 1, 4, "JobName", "MYJOB");
+
+        // MSGCLASS on continuation line 2 is resolvable
+        assert_entity(&result, 2, 16, "Parameter", "MSGCLASS");
+
+        // Step name after continuation still resolvable
+        assert_entity(&result, 3, 4, "StepName", "STEP1");
+    }
+
+    #[test]
+    fn test_entity_resolution_nested_if() {
+        let input =
+            "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (RC > 0) THEN\n//   IF (RC > 4) THEN\n//STEPA EXEC PGM=Y\n//   ELSE\n//STEPB EXEC PGM=Z\n//   ENDIF\n// ENDIF\n";
+        let result = analyze(input);
+
+        // First-level IF/THEN keywords
+        assert_entity(&result, 3, 4, "Keyword", "IF");
+        assert_entity(&result, 3, 16, "Keyword", "THEN");
+
+        // Nested IF/THEN keywords
+        assert_entity(&result, 4, 6, "Keyword", "IF");
+        assert_entity(&result, 4, 18, "Keyword", "THEN");
+
+        // Step inside nested THEN body
+        assert_entity(&result, 5, 4, "StepName", "STEPA");
+
+        // Nested ELSE/ENDIF
+        assert_entity(&result, 6, 6, "Keyword", "ELSE");
+        assert_entity(&result, 8, 6, "Keyword", "ENDIF");
+
+        // Outer ENDIF
+        assert_entity(&result, 9, 4, "Keyword", "ENDIF");
+    }
+
+    #[test]
+    fn test_entity_resolution_empty_input() {
+        let result = analyze("");
+        assert_no_entity(&result, 1, 1);
     }
 }

@@ -14,16 +14,18 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use jcl_common as common;
+use jcl_analyzer::hover::HoverProvider;
 use tower_lsp::lsp_types::{
-    self as lspt, CompletionOptions, DiagnosticSeverity, SemanticTokensFullOptions,
-    SemanticTokensOptions, SemanticTokensResult, SemanticTokensServerCapabilities,
-    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    WorkDoneProgressOptions,
+    self as lspt, CompletionOptions, DiagnosticSeverity, HoverProviderCapability,
+    SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensResult,
+    SemanticTokensServerCapabilities, ServerCapabilities, TextDocumentSyncCapability,
+    TextDocumentSyncKind, WorkDoneProgressOptions,
 };
 use tower_lsp::{Client, LanguageServer};
 use tracing::{error, info};
 
 use crate::completion;
+use crate::hover_renderer;
 use crate::semantic_tokens;
 
 /// In-memory document storage.
@@ -38,6 +40,11 @@ pub struct Backend {
     documents: Mutex<HashMap<lspt::Url, String>>,
     /// Server start time for uptime tracking in logs
     start_time: Instant,
+    /// Hover provider for generating semantic hover content.
+    ///
+    /// Belongs to the semantic analyzer layer — this backend only
+    /// calls into it, never implements hover logic itself.
+    hover_provider: HoverProvider,
 }
 
 impl Backend {
@@ -48,6 +55,7 @@ impl Backend {
             client,
             documents: Mutex::new(HashMap::new()),
             start_time: Instant::now(),
+            hover_provider: HoverProvider::new(),
         }
     }
 
@@ -206,7 +214,7 @@ impl LanguageServer for Backend {
                     resolve_provider: Some(false),
                     ..Default::default()
                 }),
-                hover_provider: None,
+                hover_provider: Some(HoverProviderCapability::Simple(true)),
                 semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
                     SemanticTokensOptions {
                         legend: semantic_tokens::legend(),
@@ -331,6 +339,94 @@ impl LanguageServer for Backend {
         info!("Returning {} completion(s) for {uri_str}", items.len());
 
         Ok(Some(lspt::CompletionResponse::Array(items)))
+    }
+
+    /// Handles textDocument/hover requests.
+    ///
+    /// The hover pipeline:
+    ///
+    /// 1. Retrieve document content for the requested URI
+    /// 2. Run analysis (parse + semantic analysis)
+    /// 3. Convert LSP 0-based position → analyzer 1-based position
+    /// 4. Resolve the semantic entity at that position
+    /// 5. Generate structured HoverContent from the entity
+    /// 6. Render HoverContent to markdown (presentation only)
+    /// 7. Return LSP Hover response
+    ///
+    /// This handler is intentionally thin — it orchestrates, not
+    /// implements. All semantic knowledge lives in the analyzer layer.
+    async fn hover(
+        &self,
+        params: lspt::HoverParams,
+    ) -> tower_lsp::jsonrpc::Result<Option<lspt::Hover>> {
+        let uri = &params.text_document_position_params.text_document.uri;
+        let pos = params.text_document_position_params.position;
+        let uri_str = uri.as_str();
+        info!("Hover requested at {}:{}:{}", uri_str, pos.line, pos.character);
+
+        let source = self
+            .documents
+            .lock()
+            .unwrap()
+            .get(uri)
+            .cloned()
+            .unwrap_or_default();
+
+        if source.is_empty() {
+            return Ok(None);
+        }
+
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            jcl_analyzer::analyze(&source)
+        })) {
+            Ok(r) => r,
+            Err(panic_err) => {
+                let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
+                    format!("Hover analysis panic: {s}")
+                } else {
+                    "Hover analysis panic".to_string()
+                };
+                error!("{msg}");
+                return Ok(None);
+            }
+        };
+
+        // Convert LSP 0-based position to analyzer 1-based position
+        let analyzer_line = pos.line.saturating_add(1);
+        let analyzer_col = pos.character.saturating_add(1);
+
+        let entity = match result.resolve_at_position(analyzer_line, analyzer_col) {
+            Some(e) => e,
+            None => {
+                info!("No entity at {}:{}:{}", uri_str, pos.line, pos.character);
+                return Ok(None);
+            }
+        };
+
+        let content = match self.hover_provider.hover_for_entity(entity) {
+            Some(c) => c,
+            None => {
+                info!(
+                    "No hover content for entity {:?} at {}:{}:{}",
+                    entity.name(),
+                    uri_str,
+                    pos.line,
+                    pos.character
+                );
+                return Ok(None);
+            }
+        };
+
+        info!(
+            "Hover response for {} at {}:{}:{} — {}",
+            entity.name(),
+            uri_str,
+            pos.line,
+            pos.character,
+            content.title
+        );
+
+        Ok(Some(hover_renderer::build_hover(&content, analyzer_line)))
     }
 
     async fn semantic_tokens_full(
@@ -462,5 +558,163 @@ mod tests {
         let diag = JclDiag::warning(Span::new(0, 1, 1, 5), "semantic warning")
             .with_source("jcl-semantic");
         assert_eq!(diag.source, "jcl-semantic");
+    }
+
+    // ── Hover pipeline tests ──────────────────────────────
+
+    /// Simulates the hover pipeline: analyze → resolve → hover content.
+    /// Returns the hover title if content is found, or None.
+    fn hover_title_for_position(source: &str, line_0based: u32, col_0based: u32) -> Option<String> {
+        let result = jcl_analyzer::analyze(source);
+        let analyzer_line = line_0based.saturating_add(1);
+        let analyzer_col = col_0based.saturating_add(1);
+        let entity = result.resolve_at_position(analyzer_line, analyzer_col)?;
+        let provider = HoverProvider::new();
+        let content = provider.hover_for_entity(entity)?;
+        Some(content.title)
+    }
+
+    #[test]
+    fn test_hover_keyword_exec() {
+        let source = "//STEP01 EXEC PGM=IEFBR14\n";
+        let title = hover_title_for_position(source, 0, 10).unwrap();
+        assert_eq!(title, "JCL Keyword: EXEC");
+    }
+
+    #[test]
+    fn test_hover_keyword_job() {
+        let source = "//PAYROLL JOB CLASS=A\n";
+        let title = hover_title_for_position(source, 0, 10).unwrap();
+        assert_eq!(title, "JCL Keyword: JOB");
+    }
+
+    #[test]
+    fn test_hover_keyword_dd() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=IEFBR14\n//SYSUT1 DD DUMMY\n";
+        let title = hover_title_for_position(source, 2, 9).unwrap();
+        assert_eq!(title, "JCL Keyword: DD");
+    }
+
+    #[test]
+    fn test_hover_parameter_pgm() {
+        let source = "//STEP01 EXEC PGM=IEFBR14\n";
+        let title = hover_title_for_position(source, 0, 14).unwrap();
+        assert_eq!(title, "EXEC Parameter: PGM");
+    }
+
+    #[test]
+    fn test_hover_program_iefbr14() {
+        let source = "//STEP01 EXEC PGM=IEFBR14\n";
+        let title = hover_title_for_position(source, 0, 18).unwrap();
+        assert_eq!(title, "z/OS Utility: IEFBR14");
+    }
+
+    #[test]
+    fn test_hover_job_name() {
+        let source = "//PAYROLL JOB\n";
+        let title = hover_title_for_position(source, 0, 2).unwrap();
+        assert!(title.contains("PAYROLL"));
+        assert!(title.starts_with("Job:"));
+    }
+
+    #[test]
+    fn test_hover_step_name() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=IEFBR14\n";
+        let title = hover_title_for_position(source, 1, 2).unwrap();
+        assert!(title.contains("STEP01"));
+        assert!(title.starts_with("Step:"));
+    }
+
+    #[test]
+    fn test_hover_dd_name() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=X\n//SYSUT1 DD DUMMY\n";
+        let title = hover_title_for_position(source, 2, 2).unwrap();
+        assert!(title.contains("SYSUT1"));
+        assert!(title.starts_with("DD Name:"));
+    }
+
+    #[test]
+    fn test_hover_unknown_position_returns_none() {
+        let source = "//MYJOB JOB\n";
+        let result = hover_title_for_position(source, 10, 10);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_hover_empty_source_returns_none() {
+        let result = hover_title_for_position("", 0, 0);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_hover_keyword_if() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=X\n// IF (RC > 4) THEN\n//STEP02 EXEC PGM=Y\n// ENDIF\n";
+        let title = hover_title_for_position(source, 2, 3).unwrap();
+        assert_eq!(title, "JCL Keyword: IF");
+    }
+
+    #[test]
+    fn test_hover_keyword_then() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=X\n// IF (RC > 4) THEN\n// ENDIF\n";
+        let title = hover_title_for_position(source, 2, 16).unwrap();
+        assert_eq!(title, "JCL Keyword: THEN");
+    }
+
+    #[test]
+    fn test_hover_keyword_endif() {
+        let source = "//MYJOB JOB\n// IF (RC > 4) THEN\n// ENDIF\n";
+        let title = hover_title_for_position(source, 2, 4).unwrap();
+        assert_eq!(title, "JCL Keyword: ENDIF");
+    }
+
+    #[test]
+    fn test_hover_parameter_dsn() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=X\n//SYSUT1 DD DSN=MY.DATA\n";
+        let title = hover_title_for_position(source, 2, 12).unwrap();
+        assert_eq!(title, "DD Parameter: DSN");
+    }
+
+    #[test]
+    fn test_hover_parameter_sysout() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=X\n//SYSPRINT DD SYSOUT=*\n";
+        let title = hover_title_for_position(source, 2, 18).unwrap();
+        assert_eq!(title, "DD Parameter: SYSOUT");
+    }
+
+    #[test]
+    fn test_hover_program_idcams() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=IDCAMS\n";
+        let title = hover_title_for_position(source, 1, 18).unwrap();
+        assert_eq!(title, "z/OS Utility: IDCAMS");
+    }
+
+    #[test]
+    fn test_hover_program_sort() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=SORT\n";
+        let title = hover_title_for_position(source, 1, 18).unwrap();
+        assert_eq!(title, "z/OS Utility: SORT");
+    }
+
+    #[test]
+    fn test_hover_parameter_disp() {
+        let source = "//MYJOB JOB\n//STEP01 EXEC PGM=X\n//SYSUT1 DD DSN=D,DISP=SHR\n";
+        let title = hover_title_for_position(source, 2, 18).unwrap();
+        assert_eq!(title, "DD Parameter: DISP");
+    }
+
+    #[test]
+    fn test_hover_renderer_produces_markdown() {
+        let source = "//STEP1 EXEC PGM=IEFBR14\n";
+        let result = jcl_analyzer::analyze(source);
+        let entity = result
+            .resolve_at_position(1, 10)
+            .expect("Expected entity at EXEC");
+        let provider = HoverProvider::new();
+        let content = provider
+            .hover_for_entity(entity)
+            .expect("Expected hover content");
+        let md = hover_renderer::render_content(&content);
+        assert!(md.contains("**JCL Keyword: EXEC**"));
+        assert!(md.contains("Defines an execution step"));
     }
 }
