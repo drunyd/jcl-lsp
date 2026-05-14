@@ -1252,6 +1252,29 @@ mod tests {
     }
 
     #[test]
+    fn test_sysout_star_semantic_tokens() {
+        // SYSOUT=* should highlight SYSOUT as Property and not break
+        // the semantic token stream. The '*' value itself is not highlighted
+        // (bare identifier values without '&' produce no tokens).
+        let tokens = tokens_for("//SYSOUT DD SYSOUT=*");
+        // DD: SYSOUT(V) DD(K) SYSOUT(PR)
+        assert_eq!(tokens.len(), 3);
+        assert_token_at(&tokens, 0, 0, 2, 6, V);
+        assert_token_at(&tokens, 1, 0, 9, 2, K);
+        assert_token_at(&tokens, 2, 0, 12, 6, PR);
+    }
+
+    #[test]
+    fn test_sysout_alpha_semantic_tokens() {
+        // SYSOUT=A should highlight identically
+        let tokens = tokens_for("//SYSOUT DD SYSOUT=A");
+        assert_eq!(tokens.len(), 3);
+        assert_token_at(&tokens, 0, 0, 2, 6, V);
+        assert_token_at(&tokens, 1, 0, 9, 2, K);
+        assert_token_at(&tokens, 2, 0, 12, 6, PR);
+    }
+
+    #[test]
     fn test_parameter_keyword_known_list() {
         let tokens = tokens_for("//MYJOB JOB MSGLEVEL=(1,1),CLASS=A,NOTIFY=&SYSUID");
         assert_eq!(tokens.len(), 6);

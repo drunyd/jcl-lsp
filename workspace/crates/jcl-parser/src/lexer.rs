@@ -365,7 +365,37 @@ impl Lexer {
                 }
                 '*' if self.is_dd_asterisk() => {
                     // DD * pattern: inline data follows
+                    // This check must come first — DD * is a special JCL construct
+                    // that marks the start of in-stream data, not a parameter value.
                     let tok = self.make_token(TokenKind::InlineDataStart, 1);
+                    self.tokens.push(tok);
+                    self.advance();
+                }
+                '*' => {
+                    // Standalone '*' as a parameter value (e.g., SYSOUT=*).
+                    //
+                    // In JCL, '*' is a valid special value for certain parameters
+                    // like SYSOUT=* (output class), and can appear in other operand
+                    // positions as a symbolic reference.
+                    //
+                    // Context sensitivity:
+                    //   - DD *    → InlineDataStart (handled above)
+                    //   - SYSOUT=* → Identifier("*") (parameter value)
+                    //   - Any other operand '*' → Identifier("*")
+                    //
+                    // The preceding DD * check (is_dd_asterisk) distinguishes inline
+                    // data from parameter value usage by walking backwards through
+                    // the token stream. When '*' appears after '=', the backward walk
+                    // hits 'Equals' which breaks the search, so is_dd_asterisk returns
+                    // false — correctly identifying this as a parameter value.
+                    //
+                    // Without this handling, '*' would be silently consumed by the
+                    // wildcard branch below, causing the parser to see a missing value
+                    // after '=' and emit a false "expected value after '=' " diagnostic.
+                    let tok = Token {
+                        kind: TokenKind::Identifier("*".to_string()),
+                        span: Span::new(self.pos as u32, self.line, self.col, 1),
+                    };
                     self.tokens.push(tok);
                     self.advance();
                 }
@@ -1175,6 +1205,77 @@ mod tests {
                 TokenKind::Identifier("PGM".to_string()),
                 TokenKind::Equals,
                 TokenKind::Identifier("IEFBR14".to_string()),
+            ]
+        );
+    }
+
+    // ── Asterisk as parameter value ──────────
+
+    #[test]
+    fn test_asterisk_as_parameter_value() {
+        // SYSOUT=*: '*' is a valid SYSOUT value, not InlineDataStart
+        let tokens = tokens_ignore_nl("//SYSOUT DD SYSOUT=*");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::Identifier("SYSOUT".to_string()),
+                TokenKind::Dd,
+                TokenKind::Identifier("SYSOUT".to_string()),
+                TokenKind::Equals,
+                TokenKind::Identifier("*".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_asterisk_as_positional_value() {
+        // * as a standalone positional parameter value
+        let tokens = tokens_ignore_nl("//TEST JOB *");
+        assert!(
+            tokens.contains(&TokenKind::Identifier("*".to_string())),
+            "Expected Identifier('*') in tokens: {:?}",
+            tokens
+        );
+    }
+
+    #[test]
+    fn test_dd_asterisk_still_inline_data() {
+        // DD * must still produce InlineDataStart (backward compat)
+        let tokens = tokens_ignore_nl("//DD1 DD *");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::Identifier("DD1".to_string()),
+                TokenKind::Dd,
+                TokenKind::InlineDataStart,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_asterisk_after_equals_is_identifier() {
+        // CLASS=* should tokenize * as Identifier, not skip it
+        let tokens = tokens_ignore_nl("//TEST JOB CLASS=*");
+        assert!(
+            tokens.contains(&TokenKind::Identifier("*".to_string())),
+            "Expected Identifier('*') for CLASS=* in tokens: {:?}",
+            tokens
+        );
+    }
+
+    #[test]
+    fn test_asterisk_does_not_break_dd_data() {
+        // DD DATA should still work as InlineDataStart
+        let tokens = tokens_ignore_nl("//DD1 DD DATA");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::Identifier("DD1".to_string()),
+                TokenKind::Dd,
+                TokenKind::InlineDataStart,
             ]
         );
     }

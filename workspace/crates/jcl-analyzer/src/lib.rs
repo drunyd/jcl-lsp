@@ -540,6 +540,25 @@ mod tests {
         assert_no_diagnostics(&result.diagnostics);
     }
 
+    #[test]
+    fn test_valid_jcl_sysout_star() {
+        // SYSOUT=* must parse and analyze without errors.
+        // '*' is a valid SYSOUT value in JCL — the '*' is tokenized as
+        // an identifier value, parsed as a keyword parameter value,
+        // and should not produce any syntax or semantic diagnostics.
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=IEFBR14\n//SYSOUT DD SYSOUT=*\n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+    }
+
+    #[test]
+    fn test_valid_jcl_sysout_group() {
+        // SYSOUT=(A,INTRDR) must also pass cleanly
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=IEFBR14\n//SYSOUT DD SYSOUT=(A,INTRDR)\n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+    }
+
     // ── Symbol extraction ──────────────────────────────────
 
     #[test]

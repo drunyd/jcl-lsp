@@ -1564,6 +1564,96 @@ mod tests {
         }
     }
 
+    // ── SYSOUT=* and special parameter values ───────────
+
+    #[test]
+    fn test_sysout_star_valid_syntax() {
+        // SYSOUT=* is valid JCL: '*' is a special SYSOUT value meaning
+        // "print to default output class". The parser must accept it as
+        // a valid parameter value token produced by the lexer.
+        let file = parse_ok("//SYSOUT DD SYSOUT=*\n");
+        assert_dd(&file.statements[0], Some("SYSOUT"), 1);
+        let params = stmt_params(&file.statements[0]);
+        assert_keyword_param(&params[0], "SYSOUT", Some("*"));
+    }
+
+    #[test]
+    fn test_sysout_alpha_valid_syntax() {
+        // SYSOUT=A: standard single-character SYSOUT class value
+        let file = parse_ok("//SYSOUT DD SYSOUT=A\n");
+        assert_dd(&file.statements[0], Some("SYSOUT"), 1);
+        let params = stmt_params(&file.statements[0]);
+        assert_keyword_param(&params[0], "SYSOUT", Some("A"));
+    }
+
+    #[test]
+    fn test_sysout_group_valid_syntax() {
+        // SYSOUT=(A,INTRDR): SYSOUT with subparameter group
+        // (form name INTRDR = internal reader)
+        let file = parse_ok("//SYSOUT DD SYSOUT=(A,INTRDR)\n");
+        assert_dd(&file.statements[0], Some("SYSOUT"), 1);
+        match &file.statements[0] {
+            Statement::Dd(dd) => match &dd.params[0] {
+                Parameter::Keyword(kw) => {
+                    assert_eq!(kw.keyword, "SYSOUT");
+                    match &kw.value {
+                        Some(Value::Group(sub, _)) => {
+                            assert_eq!(sub.len(), 2);
+                            assert_positional_param(&sub[0], "A");
+                            assert_positional_param(&sub[1], "INTRDR");
+                        }
+                        _ => panic!("Expected group value for SYSOUT=(A,INTRDR)"),
+                    }
+                }
+                _ => panic!("Expected keyword parameter"),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_sysout_missing_value_error() {
+        // SYSOUT= with no value after '=' should produce a diagnostic.
+        // The parser must still detect this as an error even with the new
+        // '*' handler, since trailing '=' without a value is still invalid.
+        let (_file, diags) = parse_err("//SYSOUT DD SYSOUT=\n");
+        assert!(
+            diags.iter().any(|d| d.message.contains("Expected value after '='")),
+            "Expected 'expected value' diagnostic for SYSOUT=, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn test_sysout_unclosed_paren_error() {
+        // SYSOUT=( with no closing paren should produce a diagnostic
+        let (_file, diags) = parse_err("//SYSOUT DD SYSOUT=(\n");
+        assert!(
+            diags.iter().any(|d| d.message.contains("Unterminated") || d.message.contains("missing")),
+            "Expected error diagnostic for unclosed paren, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn test_multiple_params_with_star_value() {
+        // Star value should not interfere with subsequent parameters
+        let file = parse_ok("//DD1 DD SYSOUT=*,DISP=SHR\n");
+        assert_dd(&file.statements[0], Some("DD1"), 2);
+        let params = stmt_params(&file.statements[0]);
+        assert_keyword_param(&params[0], "SYSOUT", Some("*"));
+        assert_keyword_param(&params[1], "DISP", Some("SHR"));
+    }
+
+    #[test]
+    fn test_star_value_in_job_params() {
+        // * should work as a general JCL value beyond DD contexts
+        let file = parse_ok("//MYJOB JOB CLASS=*\n");
+        assert_job(&file.statements[0], Some("MYJOB"), 1);
+        let params = stmt_params(&file.statements[0]);
+        assert_keyword_param(&params[0], "CLASS", Some("*"));
+    }
+
     // ── IF/THEN/ELSE/ENDIF ────────────────────────────────
 
     #[test]
@@ -1671,12 +1761,19 @@ mod tests {
         let input = "//MYJOB JOB CLASS=A,\n//             MSGCLASS=X\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n";
         let (file, diags) = parse(&input);
         if diags.is_empty() {
-            // Continuation was detected: JOB has 2 params
-            assert_eq!(file.statements.len(), 3, "JOB + IF block (with continuation)");
+            // Continuation was detected via try_skip_continuation:
+            // MSGCLASS=X is merged into JOB params (not a separate statement).
+            // Result: JOB (with 2 params) + IF block = 2 statements.
+            assert_eq!(
+                file.statements.len(),
+                2,
+                "JOB + IF block (continuation merged into JOB): got {:?}",
+                file.statements.iter().map(|s| std::mem::discriminant(s)).collect::<Vec<_>>()
+            );
             assert_job(&file.statements[0], Some("MYJOB"), 2);
         } else {
-            // Continuation was not detected: orphaned continuation line
-            // becomes a separate statement. Check that IF block still parses.
+            // Continuation was not detected: // MSGCLASS=X is parsed as
+            // a separate (erroneous) statement. Check that IF block still parses.
             let if_count = file.statements.iter().filter(|s| matches!(s, Statement::If(_))).count();
             assert!(
                 if_count >= 1,
