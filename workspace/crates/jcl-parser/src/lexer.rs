@@ -79,6 +79,15 @@ pub enum TokenKind {
     /// SET keyword - assigns a symbolic parameter
     Set,
 
+    /// IF keyword - conditional control flow start
+    If,
+    /// THEN keyword - end of IF condition, start of THEN block
+    Then,
+    /// ELSE keyword - alternate branch in conditional
+    Else,
+    /// ENDIF keyword - conditional control flow end
+    Endif,
+
     /// Comment text from //* to end of line
     Comment(String),
 
@@ -368,6 +377,12 @@ impl Lexer {
                         // The preceding keyword was DD, so this marks inline data
                         let tok = self.make_token(TokenKind::InlineDataStart, word.len() as u32);
                         self.tokens.push(tok);
+                    } else if matches!(word.as_str(), "THEN" | "ELSE" | "ENDIF") {
+                        // THEN, ELSE, ENDIF can appear in operand position
+                        // (e.g., after an IF condition). Emit them as keyword
+                        // tokens so the parser and semantic token layer can
+                        // classify them correctly.
+                        self.emit_keyword(&word);
                     } else {
                         self.emit_identifier(&word);
                     }
@@ -620,6 +635,10 @@ impl Lexer {
             "PROC" => TokenKind::Proc,
             "PEND" => TokenKind::Pend,
             "SET" => TokenKind::Set,
+            "IF" => TokenKind::If,
+            "THEN" => TokenKind::Then,
+            "ELSE" => TokenKind::Else,
+            "ENDIF" => TokenKind::Endif,
             _ => TokenKind::Identifier(word.to_string()),
         };
         self.tokens.push(Token {
@@ -668,7 +687,10 @@ fn is_ident_continue(c: char) -> bool {
 
 /// Returns true if the word is a recognized JCL keyword.
 fn is_keyword(word: &str) -> bool {
-    matches!(word, "JOB" | "EXEC" | "DD" | "PROC" | "PEND" | "SET")
+    matches!(
+        word,
+        "JOB" | "EXEC" | "DD" | "PROC" | "PEND" | "SET" | "IF" | "THEN" | "ELSE" | "ENDIF"
+    )
 }
 
 #[cfg(test)]
@@ -1171,6 +1193,68 @@ mod tests {
                 TokenKind::Identifier("#PARM".to_string()),
                 TokenKind::Equals,
                 TokenKind::Identifier("1".to_string()),
+            ]
+        );
+    }
+
+    // ── IF/THEN/ELSE/ENDIF ──────────────────
+
+    #[test]
+    fn test_if_keyword_tokens() {
+        let tokens = tokens_ignore_nl("// IF (STEP1.RC > 4) THEN");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::If,
+                TokenKind::LeftParen,
+                TokenKind::Identifier("STEP1.RC".to_string()),
+                // `>` is silently skipped (unknown char)
+                TokenKind::Identifier("4".to_string()),
+                TokenKind::RightParen,
+                TokenKind::Then,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_else_keyword() {
+        let tokens = tokens_ignore_nl("// ELSE");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::Else,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_endif_keyword() {
+        let tokens = tokens_ignore_nl("// ENDIF");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::Endif,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_if_with_named_prefix() {
+        // An identifier before IF should be treated as name, not keyword
+        let tokens = tokens_ignore_nl("//CHECKIT IF (X) THEN");
+        assert_eq!(
+            tokens,
+            vec![
+                TokenKind::SlashSlash,
+                TokenKind::Identifier("CHECKIT".to_string()),
+                TokenKind::If,
+                TokenKind::LeftParen,
+                TokenKind::Identifier("X".to_string()),
+                TokenKind::RightParen,
+                TokenKind::Then,
             ]
         );
     }

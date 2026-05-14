@@ -102,6 +102,9 @@ impl CompletionEngine {
             Self::keyword("SET", "Set variable statement"),
             Self::keyword("PROC", "Procedure start statement"),
             Self::keyword("PEND", "Procedure end statement"),
+            Self::keyword("IF", "Conditional IF statement"),
+            Self::keyword("ELSE", "ELSE branch of IF statement"),
+            Self::keyword("ENDIF", "End of IF statement"),
         ]
     }
 
@@ -395,6 +398,14 @@ mod tests {
     fn test_set_keyword_in_new_statement() {
         let items = completions_for("// ", 0, 3);
         assert_has_label(&items, "SET");
+    }
+
+    #[test]
+    fn test_if_completion_in_statement_keywords() {
+        let items = completions_for("//", 0, 2);
+        assert_has_label(&items, "IF");
+        assert_has_label(&items, "ELSE");
+        assert_has_label(&items, "ENDIF");
     }
 
     #[test]

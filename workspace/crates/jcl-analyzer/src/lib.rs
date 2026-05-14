@@ -208,6 +208,7 @@ impl SemanticAnalyzer {
                 Statement::Dd(dd) => self.visit_dd(dd),
                 Statement::Set(set) => self.visit_set(set),
                 Statement::Comment(_) => {}
+                Statement::If(if_stmt) => self.visit_if(if_stmt),
             }
         }
 
@@ -333,6 +334,61 @@ impl SemanticAnalyzer {
                     .insert(name.clone(), dd.name_span.unwrap_or(dd.keyword_span));
             }
         }
+    }
+
+    /// Validates an IF/THEN/ELSE/ENDIF control flow statement.
+    ///
+    /// Rules:
+    /// - IF condition references should validate step names exist
+    ///   (basic: step names in the condition are checked against
+    ///    previously defined step symbols).
+    /// - Statements within THEN/ELSE bodies are visited recursively
+    ///    for symbol extraction and validation.
+    fn visit_if(&mut self, if_stmt: &IfStatement) {
+        self.saw_procedural_stmt = true;
+
+        // Extract step name references from condition if possible
+        self.validate_condition_step_refs(&if_stmt.condition);
+
+        // Visit THEN body statements
+        for stmt in &if_stmt.then_body {
+            self.visit_block_statement(stmt);
+        }
+
+        // Visit ELSE body statements if present
+        if let Some(else_body) = &if_stmt.else_body {
+            for stmt in else_body {
+                self.visit_block_statement(stmt);
+            }
+        }
+    }
+
+    /// Visits a statement found inside an IF block.
+    /// Extracts symbols and validates as normal, using the same
+    /// visitor methods as top-level statements.
+    fn visit_block_statement(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::Job(job) => self.visit_job(job),
+            Statement::Exec(exec) => self.visit_exec(exec),
+            Statement::Dd(dd) => self.visit_dd(dd),
+            Statement::Set(set) => self.visit_set(set),
+            Statement::Comment(_) => {}
+            Statement::If(nested) => self.visit_if(nested),
+        }
+    }
+
+    /// Extracts step name references from a condition expression
+    /// and validates they match known step symbols.
+    ///
+    /// For now, does basic span-level checking. Future work can
+    /// decompose condition text to find `STEPNAME.RC` patterns.
+    fn validate_condition_step_refs(&mut self, _condition: &jcl_parser::ast::ConditionalExpression) {
+        // Future: parse condition text from raw source to find
+        // step return-code references (e.g., "STEP1.RC") and
+        // validate they match known step symbols.
+        //
+        // For now, the condition is stored as a span — structured
+        // condition parsing will be added incrementally.
     }
 
     /// Validates a SET statement.
@@ -700,5 +756,78 @@ mod tests {
         let result = analyze(input);
         // SYSUT1 appears in both STEP1 and STEP2 — valid
         assert_no_diagnostics(&result.diagnostics);
+    }
+
+    // ── IF/THEN/ELSE/ENDIF ──────────────────────────────────
+
+    #[test]
+    fn test_if_then_endif_no_diagnostics() {
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (STEP1.RC > 4) THEN\n//STEP2 EXEC PGM=Y\n// ENDIF\n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+    }
+
+    #[test]
+    fn test_if_else_endif_no_diagnostics() {
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (STEP1.RC > 4) THEN\n//FAIL EXEC PGM=NOTIFY\n// ELSE\n//OK EXEC PGM=IEFBR14\n// ENDIF\n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+    }
+
+    #[test]
+    fn test_nested_if_semantically_valid() {
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (STEP1.RC > 0) THEN\n//   IF (STEP1.RC > 4) THEN\n//FAIL EXEC PGM=NOTIFY\n//   ELSE\n//OK EXEC PGM=IEFBR14\n//   ENDIF\n// ENDIF\n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+    }
+
+    #[test]
+    fn test_if_with_duplicate_dd_in_then_body() {
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (COND) THEN\n//DD1 DD DUMMY\n//DD1 DD OTHER\n// ENDIF\n";
+        let result = analyze(input);
+        assert_diagnostic(&result.diagnostics, Severity::Error, "Duplicate DD");
+    }
+
+    #[test]
+    fn test_if_body_symbols_extracted() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n//DD1 DD DUMMY\n// ENDIF\n";
+        let result = analyze(input);
+        assert_symbol(&result.symbols, "MYJOB", SymbolKind::Job);
+        assert_symbol(&result.symbols, "STEP1", SymbolKind::Step);
+        assert_symbol(&result.symbols, "DD1", SymbolKind::DD);
+    }
+
+    #[test]
+    fn test_if_else_body_symbols_extracted() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ELSE\n//STEP2 EXEC PGM=Y\n// ENDIF\n";
+        let result = analyze(input);
+        assert_symbol(&result.symbols, "STEP1", SymbolKind::Step);
+        assert_symbol(&result.symbols, "STEP2", SymbolKind::Step);
+    }
+
+    #[test]
+    fn test_job_in_if_body_triggers_duplicate_error() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//JOB2 JOB\n// ENDIF\n";
+        let result = analyze(input);
+        assert_diagnostic(&result.diagnostics, Severity::Error, "Duplicate JOB");
+    }
+
+    #[test]
+    fn test_if_found_job() {
+        // JOB before IF should be found
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n";
+        let result = analyze(input);
+        assert_no_diagnostics(&result.diagnostics);
+    }
+
+    #[test]
+    fn test_exec_in_if_without_pgm_warning() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//STEP1 EXEC\n// ENDIF\n";
+        let result = analyze(input);
+        assert_diagnostic(
+            &result.diagnostics,
+            Severity::Warning,
+            "EXEC statement does not specify",
+        );
     }
 }

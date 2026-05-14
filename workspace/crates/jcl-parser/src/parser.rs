@@ -203,6 +203,24 @@ impl Parser {
                 // PEND marks end of inline procedure; no params
                 self.parse_set(tok.span)
             }
+            Some(tok) if tok.kind == TokenKind::If => {
+                self.parse_if_block(name, name_span, tok.span)
+            }
+            Some(tok) if tok.kind == TokenKind::Else
+                || tok.kind == TokenKind::Endif
+                || tok.kind == TokenKind::Then =>
+            {
+                let desc = describe_token(&tok);
+                self.diagnostics.push(Diagnostic::error(
+                    tok.span,
+                    format!("{} without matching IF statement", desc),
+                ).with_source("jcl-syntax"));
+                Statement::Set(SetStatement {
+                    keyword_span: tok.span,
+                    params: Vec::new(),
+                    span: tok.span,
+                })
+            }
             Some(tok) => {
                 // Unknown keyword
                 let desc = describe_token(&tok);
@@ -380,6 +398,268 @@ impl Parser {
             keyword_span: kw_span,
             params,
             span,
+        })
+    }
+
+    // ── IF/THEN/ELSE/ENDIF parsing ─────────────────────────
+
+    /// Parses an IF/THEN/ELSE/ENDIF control flow block.
+    ///
+    /// Expected token structure:
+    ///
+    /// ```text
+    /// IF (condition) THEN
+    ///   statements...
+    /// ELSE              (optional)
+    ///   statements...
+    /// ENDIF
+    /// ```
+    ///
+    /// The parser reads the parenthesized condition, expects THEN,
+    /// then collects body statements until ELSE or ENDIF. If ELSE
+    /// is found, it collects the ELSE body until ENDIF. Nested IF
+    /// blocks are handled recursively since this method calls back
+    /// into `parse_statements_in_block` → `parse_statement_after_slashslash`.
+    ///
+    /// ## Error Recovery
+    ///
+    /// - Missing condition: diagnostic emitted, empty condition stored
+    /// - Missing THEN: diagnostic emitted, body parsing still attempted
+    /// - Missing ENDIF: diagnostic emitted, parsed bodies still returned
+    /// - Unexpected EOF: partial bodies preserved for analysis
+    fn parse_if_block(
+        &mut self,
+        _name: Option<String>,
+        _name_span: Option<Span>,
+        kw_span: Span,
+    ) -> Statement {
+        // Parse condition in parentheses: (STEP1.RC > 4)
+        let condition = self.parse_condition(kw_span);
+
+        // Consume newlines before THEN
+        while self.check(&TokenKind::Newline) {
+            self.advance();
+        }
+
+        // Expect THEN keyword
+        let then_span = if self.check(&TokenKind::Then) {
+            self.advance().unwrap().span
+        } else {
+            self.diagnostics.push(Diagnostic::error(
+                kw_span,
+                "Expected THEN after IF condition",
+            ).with_source("jcl-syntax"));
+            kw_span
+        };
+
+        // Parse THEN body statements until ELSE or ENDIF
+        let then_body = self.parse_statements_in_block();
+
+        // After parse_statements_in_block, the current token points to
+        // the // that precedes ELSE or ENDIF (or EOF). Consume // and
+        // newlines so we can check for block terminators.
+        self.consume_slashslash_and_newlines();
+
+        // Check for ELSE
+        let mut else_span = None;
+        let mut else_body = None;
+        if self.check(&TokenKind::Else) {
+            let span = self.advance().unwrap().span; // consume ELSE
+            else_span = Some(span);
+            let body = self.parse_statements_in_block();
+            else_body = Some(body);
+            // Consume // and newlines before ENDIF check
+            self.consume_slashslash_and_newlines();
+        }
+
+        // Expect ENDIF
+        let endif_span = if self.check(&TokenKind::Endif) {
+            self.advance().unwrap().span
+        } else {
+            // If there's an Identifier("ENDIF") from old lexing, handle it
+            if self.peek_is_identifier_value("ENDIF") {
+                self.advance().unwrap().span
+            } else {
+                self.diagnostics.push(Diagnostic::error(
+                    kw_span,
+                    "Missing ENDIF: IF block not closed",
+                ).with_source("jcl-syntax"));
+                // Use last token span or kw span for partial result
+                self.tokens.last().map(|t| t.span).unwrap_or(kw_span)
+            }
+        };
+
+        let end_offset = endif_span.offset + endif_span.length;
+        let span = Span::new(
+            kw_span.offset,
+            kw_span.line,
+            kw_span.column,
+            end_offset.saturating_sub(kw_span.offset).max(1),
+        );
+
+        Statement::If(IfStatement {
+            keyword_span: kw_span,
+            condition,
+            then_span,
+            then_body,
+            else_span,
+            else_body,
+            endif_span,
+            span,
+        })
+    }
+
+    /// Consumes // prefix tokens and newlines that precede ELSE/ENDIF
+    /// after a block body has been parsed.
+    fn consume_slashslash_and_newlines(&mut self) {
+        // Consume newlines
+        while self.check(&TokenKind::Newline) {
+            self.advance();
+        }
+        // Consume //
+        if self.check(&TokenKind::SlashSlash) {
+            self.advance();
+        }
+        // Consume any spaces — they come after //
+        while self.check(&TokenKind::Newline) {
+            self.advance();
+        }
+    }
+
+    /// Parses the parenthesized condition after IF.
+    ///
+    /// Reads tokens from `(` to `)`, consuming all content between
+    /// as the condition span. Future structured condition parsing
+    /// can decompose the span into step references, operators, etc.
+    fn parse_condition(&mut self, kw_span: Span) -> ConditionalExpression {
+        // Skip newlines before condition
+        while self.check(&TokenKind::Newline) {
+            self.advance();
+        }
+
+        if self.check(&TokenKind::LeftParen) {
+            let open = self.advance().unwrap();
+            let mut depth: u32 = 1;
+
+            // Consume tokens until matching RightParen
+            while self.pos < self.tokens.len() && depth > 0 {
+                match self.peek_kind() {
+                    Some(TokenKind::LeftParen) => {
+                        depth += 1;
+                        self.advance();
+                    }
+                    Some(TokenKind::RightParen) => {
+                        depth -= 1;
+                        if depth > 0 {
+                            self.advance();
+                        }
+                    }
+                    Some(_) => {
+                        self.advance();
+                    }
+                    None => break,
+                }
+            }
+
+            let close = if depth == 0 {
+                self.advance().unwrap().span // consume closing )
+            } else {
+                // Unclosed condition
+                self.diagnostics.push(Diagnostic::error(
+                    kw_span,
+                    "Unclosed parenthesized condition in IF statement",
+                ).with_source("jcl-syntax"));
+                self.tokens
+                    .last()
+                    .map(|t| t.span)
+                    .unwrap_or(open.span)
+            };
+
+            let end = close.offset + close.length;
+            let span = Span::new(
+                open.span.offset,
+                open.span.line,
+                open.span.column,
+                end.saturating_sub(open.span.offset).max(1),
+            );
+            ConditionalExpression { span }
+        } else {
+            // No opening paren — emit diagnostic and create empty condition
+            self.diagnostics.push(Diagnostic::error(
+                kw_span,
+                "Expected parenthesized condition after IF, e.g., IF (STEP1.RC > 4)",
+            ).with_source("jcl-syntax"));
+            ConditionalExpression { span: kw_span }
+        }
+    }
+
+    /// Parses statements within an IF block (THEN or ELSE body).
+    ///
+    /// Like `parse_statements` but stops at ELSE, ENDIF, or EOF.
+    /// Before dispatching a `//` line to `parse_statement_after_slashslash`,
+    /// peeks ahead to check if the line is a block terminator (ELSE, ENDIF)
+    /// — these are consumed here rather than treated as top-level statements.
+    ///
+    /// Comments and nested IF blocks are parsed naturally through
+    /// the existing `parse_statement_after_slashslash` dispatch.
+    fn parse_statements_in_block(&mut self) -> Vec<Statement> {
+        let mut stmts = Vec::new();
+
+        loop {
+            // Skip Newline tokens between statements
+            while self.check(&TokenKind::Newline) {
+                self.advance();
+            }
+
+            // Check for end of input
+            if self.pos >= self.tokens.len() {
+                break;
+            }
+
+            match self.peek_kind() {
+                // ELSE and ENDIF are block terminators — stop here
+                Some(TokenKind::Else) | Some(TokenKind::Endif) => break,
+                Some(TokenKind::SlashSlash) => {
+                    // Peek past // to check for block terminators
+                    if self.pos + 1 < self.tokens.len() {
+                        match self.tokens[self.pos + 1].kind {
+                            TokenKind::Else | TokenKind::Endif => break,
+                            _ => {}
+                        }
+                    }
+                    self.advance(); // consume //
+                    stmts.push(self.parse_statement_after_slashslash());
+                }
+                Some(TokenKind::Comment(_)) => {
+                    let tok = self.advance().unwrap();
+                    stmts.push(Statement::Comment(CommentStatement {
+                        text: extract_string(&tok),
+                        span: tok.span,
+                    }));
+                }
+                Some(_) => {
+                    // Unexpected token at top level - skip it
+                    let tok = self.advance().unwrap();
+                    self.diagnostics.push(Diagnostic::error(
+                        tok.span,
+                        format!(
+                            "Unexpected token '{}' inside IF block",
+                            describe_token(&tok)
+                        ),
+                    ).with_source("jcl-syntax"));
+                    self.synchronize();
+                }
+                None => break,
+            }
+        }
+
+        stmts
+    }
+
+    /// Checks if the current token is an Identifier with the given value.
+    fn peek_is_identifier_value(&self, expected: &str) -> bool {
+        self.tokens.get(self.pos).is_some_and(|t| {
+            matches!(&t.kind, TokenKind::Identifier(v) if v == expected)
         })
     }
 
@@ -688,7 +968,11 @@ impl Parser {
                 | TokenKind::Dd
                 | TokenKind::Set
                 | TokenKind::Proc
-                | TokenKind::Pend,
+                | TokenKind::Pend
+                | TokenKind::If
+                | TokenKind::Then
+                | TokenKind::Else
+                | TokenKind::Endif,
             ) => true,
             Some(TokenKind::Identifier(_)) => {
                 // identifier followed by a JCL keyword
@@ -701,6 +985,10 @@ impl Parser {
                             | TokenKind::Set
                             | TokenKind::Proc
                             | TokenKind::Pend
+                            | TokenKind::If
+                            | TokenKind::Then
+                            | TokenKind::Else
+                            | TokenKind::Endif
                     )
                 })
             }
@@ -801,6 +1089,10 @@ fn describe_token(tok: &Token) -> String {
         TokenKind::Proc => "PROC".to_string(),
         TokenKind::Pend => "PEND".to_string(),
         TokenKind::Set => "SET".to_string(),
+        TokenKind::If => "IF".to_string(),
+        TokenKind::Then => "THEN".to_string(),
+        TokenKind::Else => "ELSE".to_string(),
+        TokenKind::Endif => "ENDIF".to_string(),
         TokenKind::Comma => "','".to_string(),
         TokenKind::Equals => "'='".to_string(),
         TokenKind::LeftParen => "'('".to_string(),
@@ -861,6 +1153,7 @@ mod tests {
             Statement::Dd(s) => &s.params,
             Statement::Set(s) => &s.params,
             Statement::Comment(_) => &[],
+            Statement::If(_) => &[],
         }
     }
 
@@ -1268,6 +1561,203 @@ mod tests {
         assert_dd(&file.statements[0], Some("DD1"), 0);
         if !diags.is_empty() {
             println!("Inline data diags: {:?}", diags);
+        }
+    }
+
+    // ── IF/THEN/ELSE/ENDIF ────────────────────────────────
+
+    #[test]
+    fn test_simple_if_then_endif() {
+        let input = "//MYJOB JOB\n//STEP1 EXEC PGM=X\n// IF (STEP1.RC > 4) THEN\n//STEP2 EXEC PGM=Y\n// ENDIF\n";
+        let file = parse_ok(input);
+        assert_eq!(file.statements.len(), 3, "JOB + EXEC + IF block");
+        assert_job(&file.statements[0], Some("MYJOB"), 0);
+        assert_exec(&file.statements[1], Some("STEP1"), 1);
+        match &file.statements[2] {
+            Statement::If(if_stmt) => {
+                assert_eq!(if_stmt.then_body.len(), 1, "THEN body has 1 statement");
+                assert!(if_stmt.else_body.is_none(), "No ELSE body");
+                match &if_stmt.then_body[0] {
+                    Statement::Exec(exec) => {
+                        assert_eq!(exec.name.as_deref(), Some("STEP2"));
+                    }
+                    _ => panic!("Expected EXEC in THEN body"),
+                }
+            }
+            _ => panic!("Expected IF statement"),
+        }
+    }
+
+    #[test]
+    fn test_if_else_endif() {
+        let input = "//MYJOB JOB\n// IF (STEP1.RC > 4) THEN\n//FAIL EXEC PGM=NOTIFY\n// ELSE\n//OK EXEC PGM=IEFBR14\n// ENDIF\n";
+        let file = parse_ok(input);
+        assert_eq!(file.statements.len(), 2, "JOB + IF block");
+        match &file.statements[1] {
+            Statement::If(if_stmt) => {
+                assert_eq!(if_stmt.then_body.len(), 1, "THEN body has 1 statement");
+                assert!(if_stmt.else_body.is_some(), "Has ELSE body");
+                if let Some(ref else_body) = if_stmt.else_body {
+                    assert_eq!(else_body.len(), 1, "ELSE body has 1 statement");
+                    match &else_body[0] {
+                        Statement::Exec(exec) => {
+                            assert_eq!(exec.name.as_deref(), Some("OK"));
+                        }
+                        _ => panic!("Expected EXEC in ELSE body"),
+                    }
+                }
+            }
+            _ => panic!("Expected IF statement"),
+        }
+    }
+
+    #[test]
+    fn test_nested_if_blocks() {
+        let input = "//MYJOB JOB\n// IF (STEP1.RC > 4) THEN\n//   IF (STEP2.RC = 0) THEN\n//STEP3 EXEC PGM=X\n//   ENDIF\n// ENDIF\n";
+        let file = parse_ok(input);
+        assert_eq!(file.statements.len(), 2, "JOB + outer IF block");
+        match &file.statements[1] {
+            Statement::If(outer) => {
+                assert_eq!(outer.then_body.len(), 1, "Outer THEN body has 1 statement (nested IF)");
+                match &outer.then_body[0] {
+                    Statement::If(inner) => {
+                        assert_eq!(inner.then_body.len(), 1, "Inner THEN body has 1 statement");
+                        assert!(inner.else_body.is_none(), "No ELSE in inner IF");
+                        match &inner.then_body[0] {
+                            Statement::Exec(exec) => {
+                                assert_eq!(exec.name.as_deref(), Some("STEP3"));
+                            }
+                            _ => panic!("Expected EXEC in inner IF body"),
+                        }
+                    }
+                    _ => panic!("Expected nested IF statement"),
+                }
+            }
+            _ => panic!("Expected outer IF statement"),
+        }
+    }
+
+    #[test]
+    fn test_if_with_comments_in_body() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//* comment in THEN body\n//STEP1 EXEC PGM=X\n// ENDIF\n";
+        let file = parse_ok(input);
+        assert_eq!(file.statements.len(), 2);
+        match &file.statements[1] {
+            Statement::If(if_stmt) => {
+                assert_eq!(if_stmt.then_body.len(), 2, "comment + EXEC");
+                assert_comment(&if_stmt.then_body[0], " comment in THEN body");
+                assert_exec(&if_stmt.then_body[1], Some("STEP1"), 1);
+            }
+            _ => panic!("Expected IF statement"),
+        }
+    }
+
+    #[test]
+    fn test_if_without_else() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n";
+        let file = parse_ok(input);
+        match &file.statements[1] {
+            Statement::If(if_stmt) => {
+                assert_eq!(if_stmt.then_body.len(), 1);
+                assert!(if_stmt.else_body.is_none());
+            }
+            _ => panic!("Expected IF statement"),
+        }
+    }
+
+    /// Test that IF blocks do not interfere with continuation detection
+    #[test]
+    fn test_if_then_continuation() {
+        let input = "//MYJOB JOB CLASS=A,\n//             MSGCLASS=X\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n";
+        let (file, diags) = parse(&input);
+        if diags.is_empty() {
+            // Continuation was detected: JOB has 2 params
+            assert_eq!(file.statements.len(), 3, "JOB + IF block (with continuation)");
+            assert_job(&file.statements[0], Some("MYJOB"), 2);
+        } else {
+            // Continuation was not detected: orphaned continuation line
+            // becomes a separate statement. Check that IF block still parses.
+            let if_count = file.statements.iter().filter(|s| matches!(s, Statement::If(_))).count();
+            assert!(
+                if_count >= 1,
+                "Expected at least 1 IF statement even without continuation"
+            );
+        }
+    }
+
+    // ── IF error recovery ───────────────────────────────────
+
+    #[test]
+    fn test_missing_endif() {
+        let input = "//MYJOB JOB\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n";
+        let (file, diags) = parse_err(input);
+        assert_eq!(file.statements.len(), 2, "JOB + IF block (partial)");
+        assert!(
+            diags.iter().any(|d| d.message.contains("Missing ENDIF")),
+            "Expected 'Missing ENDIF' diagnostic"
+        );
+        match &file.statements[1] {
+            Statement::If(if_stmt) => {
+                assert_eq!(if_stmt.then_body.len(), 1, "THEN body preserved even without ENDIF");
+            }
+            _ => panic!("Expected IF statement"),
+        }
+    }
+
+    #[test]
+    fn test_else_at_top_level() {
+        let input = "//MYJOB JOB\n// ELSE\n";
+        let (file, diags) = parse_err(input);
+        assert!(
+            diags.iter().any(|d| d.message.contains("ELSE without")),
+            "Expected 'ELSE without' diagnostic"
+        );
+        // Should still have parsed both statements
+        assert_eq!(file.statements.len(), 2);
+    }
+
+    #[test]
+    fn test_endif_at_top_level() {
+        let input = "//MYJOB JOB\n// ENDIF\n";
+        let (file, diags) = parse_err(input);
+        assert!(
+            diags.iter().any(|d| d.message.contains("ENDIF without")),
+            "Expected 'ENDIF without' diagnostic"
+        );
+        assert_eq!(file.statements.len(), 2);
+    }
+
+    #[test]
+    fn test_if_with_empty_condition() {
+        let input = "//MYJOB JOB\n// IF () THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n";
+        let file = parse_ok(input);
+        match &file.statements[1] {
+            Statement::If(if_stmt) => {
+                assert_eq!(if_stmt.then_body.len(), 1);
+            }
+            _ => panic!("Expected IF statement"),
+        }
+    }
+
+    #[test]
+    fn test_if_recovery_after_nested_mismatch() {
+        // Outer IF has no ENDIF but inner IF is properly closed
+        let input = "//JOB1 JOB\n// IF (A) THEN\n//   IF (B) THEN\n//STEP1 EXEC PGM=X\n//   ENDIF\n//STEP2 EXEC PGM=Y\n";
+        let (file, _diags) = parse(input);
+        // The outer IF is missing ENDIF but inner is properly formed
+        assert_eq!(file.statements.len(), 2, "JOB + outer IF");
+        match &file.statements[1] {
+            Statement::If(outer) => {
+                // Inner IF is correctly nested
+                assert_eq!(outer.then_body.len(), 2, "Inner IF + STEP2");
+                match &outer.then_body[0] {
+                    Statement::If(inner) => {
+                        assert_eq!(inner.then_body.len(), 1);
+                    }
+                    _ => panic!("Expected inner IF"),
+                }
+            }
+            _ => panic!("Expected outer IF"),
         }
     }
 

@@ -39,6 +39,7 @@ pub enum Statement {
     Dd(DdStatement),
     Set(SetStatement),
     Comment(CommentStatement),
+    If(IfStatement),
 }
 
 impl Statement {
@@ -50,6 +51,7 @@ impl Statement {
             Statement::Dd(s) => &s.span,
             Statement::Set(s) => &s.span,
             Statement::Comment(s) => &s.span,
+            Statement::If(s) => &s.span,
         }
     }
 }
@@ -137,6 +139,81 @@ pub struct CommentStatement {
     /// Comment text (includes leading/trailing whitespace from lexer)
     pub text: String,
     /// Full span including //* prefix
+    pub span: Span,
+}
+
+/// IF/THEN/ELSE/ENDIF conditional control flow statement.
+///
+/// Models structured conditional execution in JCL:
+///
+/// ```jcl
+/// // IF (STEP1.RC > 4) THEN
+/// //   statements...
+/// // ELSE
+/// //   statements...
+/// // ENDIF
+/// ```
+///
+/// The condition is parsed as a simple span for now. Future
+/// enhancements can add structured condition decomposition
+/// (step references, operators, numeric values).
+///
+/// ## Why Structural Modeling
+///
+/// IF blocks are modeled as structured AST nodes (rather than
+/// flat statements) because:
+///
+/// 1. **Nested analysis**: Tools can walk the AST to determine
+///    which statements execute under which conditions without
+///    reconstructing block structure from flat token streams.
+/// 2. **Diagnostic quality**: Missing ENDIF, misplaced ELSE,
+///    and nested mismatch errors are detected structurally.
+/// 3. **Semantic enrichment**: Future flow analysis (dead code,
+///    condition coverage) operates on the structured tree.
+/// 4. **Enterprise extensibility**: PROC expansion, INCLUDE
+///    resolution, and JES-aware validation all benefit from
+///    preserved control-flow boundaries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfStatement {
+    /// Span of the IF keyword
+    pub keyword_span: Span,
+    /// The condition expression inside parentheses
+    pub condition: ConditionalExpression,
+    /// Span of the THEN keyword
+    pub then_span: Span,
+    /// Statements in the THEN block (between THEN and ELSE/ENDIF)
+    pub then_body: Vec<Statement>,
+    /// Span of the ELSE keyword, if present
+    pub else_span: Option<Span>,
+    /// Optional statements in the ELSE block (between ELSE and ENDIF)
+    pub else_body: Option<Vec<Statement>>,
+    /// Span of the ENDIF keyword
+    pub endif_span: Span,
+    /// Full span from IF through ENDIF
+    pub span: Span,
+}
+
+/// A condition expression in an IF statement.
+///
+/// Currently stores the raw span of the parenthesized condition.
+/// Future work can decompose into structured operands:
+///
+/// - Step return-code references (`STEP1.RC`, `STEPNAME.RC`)
+/// - LASTCC / MAXCC references
+/// - Comparison operators (`>`, `<`, `>=`, `<=`, `=`, `¬=`)
+/// - Numeric and symbolic operands
+/// - Logical combinations
+///
+/// ## Incremental Enhancement
+///
+/// Adding structured fields to `ConditionalExpression` is
+/// backward-compatible because:
+/// - All existing consumers use `span` for diagnostics
+/// - New fields are additive (not replacing existing API)
+/// - The parser can fill fields progressively
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionalExpression {
+    /// Span including the surrounding parentheses
     pub span: Span,
 }
 

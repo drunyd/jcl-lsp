@@ -299,6 +299,7 @@ impl TokenCollector {
                 Statement::Dd(dd) => collector.visit_dd(dd),
                 Statement::Set(set) => collector.visit_set(set),
                 Statement::Comment(comment) => collector.visit_comment(comment),
+                Statement::If(if_stmt) => collector.visit_if(if_stmt),
             }
         }
 
@@ -436,6 +437,49 @@ impl TokenCollector {
     fn visit_set(&mut self, stmt: &SetStatement) {
         self.emit_span(stmt.keyword_span, TokenKind::Keyword);
         self.visit_params(&stmt.params, Ctx::Set);
+    }
+
+    /// Visit an IF/THEN/ELSE/ENDIF conditional control flow statement.
+    ///
+    /// Emits:
+    /// - IF keyword → `Keyword`
+    /// - THEN keyword → `Keyword` (on the IF line)
+    /// - ELSE keyword → `Keyword` (if present)
+    /// - ENDIF keyword → `Keyword`
+    /// - Recursively visits THEN and ELSE body statements
+    fn visit_if(&mut self, stmt: &IfStatement) {
+        self.emit_span(stmt.keyword_span, TokenKind::Keyword);
+        self.emit_span(stmt.then_span, TokenKind::Keyword);
+
+        // Visit statements in the THEN body
+        for s in &stmt.then_body {
+            self.visit_statement(s);
+        }
+
+        // Visit statements in the ELSE body (if present)
+        if let Some(else_span) = stmt.else_span {
+            self.emit_span(else_span, TokenKind::Keyword);
+        }
+        if let Some(ref else_body) = stmt.else_body {
+            for s in else_body {
+                self.visit_statement(s);
+            }
+        }
+
+        self.emit_span(stmt.endif_span, TokenKind::Keyword);
+    }
+
+    /// Dispatch to the appropriate visitor for a statement.
+    /// Used for IF body recursion.
+    fn visit_statement(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::Job(job) => self.visit_job(job),
+            Statement::Exec(exec) => self.visit_exec(exec),
+            Statement::Dd(dd) => self.visit_dd(dd),
+            Statement::Set(set) => self.visit_set(set),
+            Statement::Comment(comment) => self.visit_comment(comment),
+            Statement::If(if_stmt) => self.visit_if(if_stmt),
+        }
     }
 
     /// Visit a comment statement.
@@ -1149,6 +1193,33 @@ mod tests {
         assert_eq!(l.token_types[5], SemanticTokenType::PARAMETER);
         assert_eq!(l.token_types[6], SemanticTokenType::STRING);
         assert_eq!(l.token_types[7], SemanticTokenType::COMMENT);
+    }
+
+    // ── IF/THEN/ELSE/ENDIF ────────────────────────────────
+
+    #[test]
+    fn test_if_then_endif_keywords() {
+        let tokens = tokens_for("// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n");
+        // IF → Keyword, THEN → Keyword, ENDIF → Keyword
+        let kw_count = tokens.iter().filter(|&&(_, _, _, k)| k == K).count();
+        // At minimum: IF, THEN, ENDIF, EXEC (4 keywords)
+        assert!(kw_count >= 4, "Expected at least 4 keywords, got {}", kw_count);
+    }
+
+    #[test]
+    fn test_if_else_endif_keywords() {
+        let tokens = tokens_for("// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ELSE\n//STEP2 EXEC PGM=Y\n// ENDIF\n");
+        let kw_tokens: Vec<_> = tokens.iter().filter(|&&(_, _, _, k)| k == K).collect();
+        // Should have: IF, THEN, ELSE, ENDIF, EXEC, EXEC
+        assert_eq!(kw_tokens.len(), 6, "Expected 6 keywords");
+    }
+
+    #[test]
+    fn test_if_body_statement_tokens() {
+        let tokens = tokens_for("// IF (COND) THEN\n//STEP1 EXEC PGM=IEFBR14\n// ENDIF\n");
+        let fn_tokens: Vec<_> = tokens.iter().filter(|&&(_, _, _, k)| k == FN).collect();
+        // STEP1 + IEFBR14 = 2 function tokens
+        assert_eq!(fn_tokens.len(), 2, "Expected 2 function tokens in IF body");
     }
 
     // ── Mixed scenarios ───────────────────────────────────
