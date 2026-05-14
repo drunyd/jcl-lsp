@@ -205,6 +205,31 @@ impl Lexer {
                     }
                     continue;
                 }
+                // Single `/` (not `//` or `/*`): invalid JCL statement start.
+                // `/*` is the inline data terminator (valid non-JCL content).
+                // Emit diagnostic so the parser can produce a clear error
+                // for lines like `/ MSGCLASS=X,` rather than silently
+                // consuming them which can cause cascading errors.
+                if self.input[self.pos] == '/' {
+                    // `/*` is a valid inline data terminator — skip silently
+                    if self.pos + 1 < self.input.len() && self.input[self.pos + 1] == '*' {
+                        self.consume_line();
+                        continue;
+                    }
+                    let start_offset = self.pos;
+                    let start_line = self.line;
+                    let start_col = self.col;
+                    self.tokens.push(Token {
+                        kind: TokenKind::InvalidLine,
+                        span: Span::new(start_offset as u32, start_line, start_col, 1),
+                    });
+                    self.diagnostics.push(Diagnostic::error(
+                        Span::new(start_offset as u32, start_line, start_col, 1),
+                        "Invalid JCL statement start. Expected '//'",
+                    ).with_source("jcl-syntax"));
+                    self.consume_line();
+                    continue;
+                }
                 // Non-JCL line: could be inline data after DD * / DD DATA,
                 // or just non-JCL text. Skip it for now.
                 self.consume_line();

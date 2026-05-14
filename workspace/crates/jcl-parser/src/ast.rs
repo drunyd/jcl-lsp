@@ -40,6 +40,8 @@ pub enum Statement {
     Set(SetStatement),
     Comment(CommentStatement),
     If(IfStatement),
+    /// An invalid/unparseable statement (preserved as a partial AST node)
+    Invalid(InvalidStatement),
 }
 
 impl Statement {
@@ -52,6 +54,7 @@ impl Statement {
             Statement::Set(s) => &s.span,
             Statement::Comment(s) => &s.span,
             Statement::If(s) => &s.span,
+            Statement::Invalid(s) => &s.span,
         }
     }
 }
@@ -279,6 +282,17 @@ pub enum Value {
     /// Used for KEYWORD=(A,B) syntax
     Group(Vec<Parameter>, Span),
     // Future: Number, Symbolic(&VAR), Arithmetic, etc.
+}
+
+/// An invalid/unparseable JCL statement.
+///
+/// Produced when a line has an invalid start prefix (e.g., single `/`)
+/// or other unrecoverable syntax errors. Preserved as a partial AST node
+/// so downstream consumers can still work with surrounding valid statements.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidStatement {
+    /// Source span covering the invalid construct
+    pub span: Span,
 }
 
 impl Value {

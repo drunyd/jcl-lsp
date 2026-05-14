@@ -300,6 +300,7 @@ impl TokenCollector {
                 Statement::Set(set) => collector.visit_set(set),
                 Statement::Comment(comment) => collector.visit_comment(comment),
                 Statement::If(if_stmt) => collector.visit_if(if_stmt),
+                Statement::Invalid(_) => {} // no tokens for invalid statements
             }
         }
 
@@ -479,6 +480,7 @@ impl TokenCollector {
             Statement::Set(set) => self.visit_set(set),
             Statement::Comment(comment) => self.visit_comment(comment),
             Statement::If(if_stmt) => self.visit_if(if_stmt),
+            Statement::Invalid(_) => {} // no tokens for invalid statements
         }
     }
 

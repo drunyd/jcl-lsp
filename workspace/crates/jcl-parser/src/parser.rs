@@ -130,6 +130,16 @@ impl Parser {
                         span: tok.span,
                     }));
                 }
+                Some(TokenKind::InvalidLine) => {
+                    let tok = self.advance().unwrap();
+                    stmts.push(Statement::Invalid(InvalidStatement {
+                        span: tok.span,
+                    }));
+                    // Don't synchronize — let the main loop skip Newlines
+                    // and process the next token naturally. This ensures
+                    // each invalid line produces its own statement node
+                    // rather than being consumed by recovery.
+                }
                 Some(_) => {
                     // Unexpected token at top level - skip it
                     let tok = self.advance().unwrap();
@@ -225,12 +235,27 @@ impl Parser {
                 // Unknown keyword
                 let desc = describe_token(&tok);
                 let s = tok.span;
+                // Produce a precise, contextual error message
+                let msg: String = match tok.kind {
+                    TokenKind::Equals => {
+                        // '=' in keyword position strongly suggests an
+                        // orphaned continuation line (the preceding statement
+                        // was malformed or missing).
+                        "Malformed JCL statement continuation: expected a JCL keyword (JOB, EXEC, DD, SET, PROC, PEND) but found '='".into()
+                    }
+                    TokenKind::LeftParen => {
+                        "Malformed JCL statement: unexpected '(' — a JCL keyword (JOB, EXEC, DD, SET, PROC, PEND) is required before parameters".into()
+                    }
+                    _ => {
+                        format!(
+                            "Expected JCL keyword (JOB, EXEC, DD, SET, PROC, PEND) but found '{}'",
+                            desc
+                        )
+                    }
+                };
                 self.diagnostics.push(Diagnostic::error(
                     s,
-                    format!(
-                        "Expected JCL keyword (JOB, EXEC, DD, SET, PROC, PEND) but found '{}'",
-                        desc
-                    ),
+                    msg,
                 ).with_source("jcl-syntax"));
                 // Try to parse parameters anyway for error recovery
                 let params = self.parse_params_until_statement_end();
@@ -636,6 +661,14 @@ impl Parser {
                         text: extract_string(&tok),
                         span: tok.span,
                     }));
+                }
+                Some(TokenKind::InvalidLine) => {
+                    let tok = self.advance().unwrap();
+                    stmts.push(Statement::Invalid(InvalidStatement {
+                        span: tok.span,
+                    }));
+                    // Don't synchronize — let the main loop continue
+                    // naturally so each invalid line produces its own node.
                 }
                 Some(_) => {
                     // Unexpected token at top level - skip it
@@ -1154,6 +1187,7 @@ mod tests {
             Statement::Set(s) => &s.params,
             Statement::Comment(_) => &[],
             Statement::If(_) => &[],
+            Statement::Invalid(_) => &[],
         }
     }
 
@@ -1561,6 +1595,134 @@ mod tests {
         assert_dd(&file.statements[0], Some("DD1"), 0);
         if !diags.is_empty() {
             println!("Inline data diags: {:?}", diags);
+        }
+    }
+
+    // ── Invalid statement prefix recovery ──────────────────
+
+    #[test]
+    fn test_single_slash_invalid_line() {
+        // A line starting with "/" (not "//") should produce a diagnostic
+        let input = "/ INVALID\n";
+        let (_file, diags) = parse_err(input);
+        let has_invalid_start = diags.iter().any(|d| d.message.contains("Invalid JCL statement start"));
+        assert!(has_invalid_start, "Expected 'Invalid JCL statement start' diagnostic in: {:?}", diags);
+    }
+
+    #[test]
+    fn test_single_slash_between_valid_lines() {
+        // Invalid "/" line should not corrupt parsing of surrounding valid lines
+        let input = "//MYJOB JOB\n/ BAD LINE\n//STEP1 EXEC PGM=IEFBR14\n";
+        // Use parse() helper which captures both lexer and parser diagnostics
+        let (file, diags) = parse(input);
+        // Should have parsed all three statements: JOB + Invalid + EXEC
+        assert_eq!(file.statements.len(), 3, "Should parse all 3 statements");
+        assert_job(&file.statements[0], Some("MYJOB"), 0);
+        match &file.statements[1] {
+            Statement::Invalid(_) => {} // expected
+            _ => panic!("Expected invalid statement, got {:?}", file.statements[1]),
+        }
+        assert_exec(&file.statements[2], Some("STEP1"), 1);
+        let invalid_start_count = diags.iter().filter(|d| d.message.contains("Invalid JCL statement start")).count();
+        assert!(invalid_start_count >= 1, "Should have at least one 'Invalid JCL statement start' diagnostic");
+    }
+
+    #[test]
+    fn test_multiple_consecutive_invalid_lines() {
+        // Multiple consecutive invalid lines should each get a diagnostic
+        let input = "/ FIRST\n/ SECOND\n//VALID EXEC PGM=X\n";
+        // Use parse() helper which captures both lexer and parser diagnostics
+        let (file, diags) = parse(input);
+        // Should have parsed all three statements: Invalid + Invalid + EXEC
+        assert_eq!(file.statements.len(), 3, "Should parse all 3 statements");
+        match &file.statements[0] {
+            Statement::Invalid(_) => {} // expected
+            _ => panic!("Expected invalid statement, got {:?}", file.statements[0]),
+        }
+        match &file.statements[1] {
+            Statement::Invalid(_) => {} // expected
+            _ => panic!("Expected invalid statement, got {:?}", file.statements[1]),
+        }
+        assert_exec(&file.statements[2], Some("VALID"), 1);
+        let invalid_start_count = diags.iter().filter(|d| d.message.contains("Invalid JCL statement start")).count();
+        assert_eq!(invalid_start_count, 2, "Should have two 'Invalid JCL statement start' diagnostics");
+    }
+
+    #[test]
+    fn test_recovery_into_job_after_invalid_line() {
+        // After an invalid line, JOB statement should still parse correctly
+        let input = "/ BAD\n//MYJOB JOB CLASS=A\n";
+        let (file, diags) = parse(input);
+        // At minimum, the JOB should parse
+        let job_count = file.statements.iter().filter(|s| matches!(s, Statement::Job(_))).count();
+        assert_eq!(job_count, 1, "JOB statement should be found");
+        if let Some(Statement::Job(job)) = file.statements.iter().find(|s| matches!(s, Statement::Job(_))) {
+            assert_eq!(job.name.as_deref(), Some("MYJOB"));
+            assert_eq!(job.params.len(), 1);
+        } else {
+            panic!("Expected JOB statement");
+        }
+        // There should be at least one diagnostic (the invalid line)
+        assert!(!diags.is_empty(), "Should have diagnostics for invalid line");
+    }
+
+    #[test]
+    fn test_recovery_into_dd_after_invalid_line() {
+        // After an invalid line, DD statement should still parse correctly
+        let input = "//JOB1 JOB\n/ BAD\n//STEP1 EXEC PGM=X\n/ ANOTHER_BAD\n//DD1 DD DSN=TEST\n";
+        let (file, diags) = parse(input);
+        // Should have JOB + Invalid + EXEC + Invalid + DD
+        assert_eq!(file.statements.len(), 5, "Should parse all 5 statements");
+        assert_job(&file.statements[0], Some("JOB1"), 0);
+        assert_exec(&file.statements[2], Some("STEP1"), 1);
+        assert_dd(&file.statements[4], Some("DD1"), 1);
+        assert!(!diags.is_empty(), "Should have diagnostics");
+    }
+
+    #[test]
+    fn test_invalid_line_does_not_cascade_to_next_statement() {
+        // Invalid line should NOT cause cascading errors on subsequent lines.
+        // Each valid line after an invalid one must parse independently.
+        let input = "/ BAD\n//             MSGLEVEL=(1,1),\n//STEP1 EXEC PGM=IEFBR14\n";
+        let (file, diags) = parse(input);
+        // After the invalid line, MSGLEVEL=(1,1), has no JCL keyword.
+        // It should produce its own diagnostic but NOT prevent
+        // the EXEC statement from parsing correctly.
+        let exec_count = file.statements.iter().filter(|s| matches!(s, Statement::Exec(_))).count();
+        assert_eq!(exec_count, 1, "EXEC statement should be found");
+        // There should be a diagnostic for the invalid line
+        let invalid_count = diags.iter().filter(|d| d.message.contains("Invalid JCL statement start")).count();
+        assert_eq!(invalid_count, 1, "Should have one 'Invalid JCL statement start' diagnostic");
+    }
+
+    #[test]
+    fn test_valid_job_with_continuation_not_broken_by_invalid_line() {
+        // This is the exact scenario from the issue report:
+        // a valid JOB with continuation params, then an invalid "/" line,
+        // then a parameter line that should NOT be cascaded from the error.
+        let input = "//PAYROLL JOB (ACCT123),'NIGHTLY PAYROLL',\n//             CLASS=A,\n/             MSGCLASS=X,\n//             MSGLEVEL=(1,1),\n//STEP1 EXEC PGM=IEFBR14\n";
+        // Use parse() helper which captures both lexer and parser diagnostics
+        let (file, diags) = parse(input);
+        // We should have at least: JOB + Invalid + EXEC
+        // Note: the catch-all error recovery creates Statement::Job for
+        // malformed lines, so check by name rather than variant.
+        let payroll_jobs: Vec<_> = file.statements.iter().filter(|s| {
+            matches!(s, Statement::Job(j) if j.name.as_deref() == Some("PAYROLL"))
+        }).collect();
+        assert_eq!(payroll_jobs.len(), 1, "PAYROLL JOB statement should be found");
+        let exec_count = file.statements.iter().filter(|s| matches!(s, Statement::Exec(_))).count();
+        let invalid_count = file.statements.iter().filter(|s| matches!(s, Statement::Invalid(_))).count();
+        assert_eq!(exec_count, 1, "EXEC statement should be found");
+        assert!(invalid_count >= 1, "Invalid statement should be found");
+        // The invalid line itself must have a diagnostic
+        let invalid_start_diags: Vec<_> = diags.iter().filter(|d| d.message.contains("Invalid JCL statement start")).collect();
+        assert_eq!(invalid_start_diags.len(), 1, "Should have exactly one 'Invalid JCL statement start' diagnostic at the '/' line");
+        // The invalid line's diagnostic should be on line 3 (the / line)
+        assert_eq!(invalid_start_diags[0].span.line, 3, "Invalid line diagnostic should be on line 3");
+        // The PAYROLL JOB should have exactly 3 params (the valid ones),
+        // proving that invalid lines don't corrupt preceding statement parsing
+        if let Some(Statement::Job(job)) = file.statements.iter().find(|s| matches!(s, Statement::Job(j) if j.name.as_deref() == Some("PAYROLL"))) {
+            assert_eq!(job.params.len(), 3, "JOB should have 3 valid params (ACCT123, NIGHTLY PAYROLL, CLASS=A)");
         }
     }
 

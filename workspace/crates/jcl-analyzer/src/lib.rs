@@ -246,6 +246,7 @@ impl SemanticAnalyzer {
                 Statement::Set(set) => self.visit_set(set),
                 Statement::Comment(_) => {}
                 Statement::If(if_stmt) => self.visit_if(if_stmt),
+                Statement::Invalid(_) => {} // skip invalid statements
             }
         }
 
@@ -567,6 +568,7 @@ impl SemanticAnalyzer {
             Statement::Set(set) => self.visit_set(set),
             Statement::Comment(_) => {}
             Statement::If(nested) => self.visit_if(nested),
+            Statement::Invalid(_) => {} // skip invalid statements
         }
     }
 
