@@ -593,3 +593,21 @@ NOT from:
 - regex-only scanning
 - editor-specific APIs
 - transport-layer logic
+
+# Symbol Identity
+
+Semantic entities may participate in:
+
+- declarations
+- references
+- scope resolution
+- symbol navigation
+
+Examples:
+
+- step names define executable step symbols
+- DD names define resource symbols
+- symbolic variables define substitution symbols
+
+Future navigation features should derive from semantic symbol
+infrastructure rather than text matching.

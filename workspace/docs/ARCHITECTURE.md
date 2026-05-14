@@ -614,3 +614,22 @@ Keeping hover semantic knowledge in the analyzer layer:
 Future additions to hover content (IBM doc links, enterprise annotations,
 dataset metadata) must follow this same layer separation:
 semantic content in analyzer, rendering in transport.
+
+# Symbol Navigation
+
+The semantic analyzer owns:
+
+- symbol declaration tracking (where a name is defined)
+- symbol indexing (collecting all named entities)
+- symbol resolution (mapping a reference to its declaration)
+- definition lookup
+
+The transport layer may expose:
+
+- go-to-definition
+- references
+- rename
+
+but must NOT implement symbol semantics itself. The LSP backend
+should query the analyzer for symbol information and convert
+results to the LSP wire format only.
