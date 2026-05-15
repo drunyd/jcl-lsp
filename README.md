@@ -7,14 +7,20 @@ An enterprise-grade Language Server Protocol (LSP) implementation for IBM Job Co
 ```
 jcl-lsp (binary)
     └── tower-lsp + tokio (LSP transport over stdio)
-    └── jcl-analyzer  (semantic validation, symbol extraction)
+    │   └── completion     (keyword/proposal + symbol-based)
+    │   └── hover          (entity → markdown rendering)
+    │   └── semantic_tokens (AST-driven highlighting)
+    └── jcl-analyzer  (semantic validation, symbol extraction, entity model)
     │       └── jcl-common  (Span, Diagnostic types)
+    │       └── entity      (SemanticEntity: JobName, StepName, DdName, ...)
+    │       └── hover       (HoverProvider, HoverContent — no LSP types)
     └── jcl-parser    (lexer + recursive-descent parser)
-            └── jcl-common
-    └── jcl-zos       (platform abstraction, independent)
+    │       └── ast         (JOB, EXEC, DD, SET, PROC, PEND, IF/THEN/ELSE/ENDIF, comments, continuations)
+    │       └── jcl-common
+    └── jcl-zos       (trait-based platform abstraction)
 ```
 
-**Pipeline**: `Input → Lexer → Parser → Analyzer → Diagnostics + Symbols`
+**Pipeline**: `Input → Lexer → Parser → Analyzer → Diagnostics + Symbols + SemanticEntities`
 
 ### Design Philosophy
 
@@ -25,6 +31,8 @@ jcl-lsp (binary)
 3. **Stdio-only transport**: No TCP, no filesystem watchers, no platform-specific IPC. Works on any system with stdin/stdout.
 
 4. **Panic-safe**: All parse/analyze operations are wrapped in `catch_unwind`. A parser bug won't crash the editor.
+
+5. **AST-driven code intelligence**: Semantic tokens, completion, and hover content derive from parsed AST structures — not regex or heuristics.
 
 ## Neovim Integration
 
@@ -193,76 +201,50 @@ RUST_LOG=debug jcl-lsp
 
 ## Smoke Test
 
-Verify the server works end-to-end:
-
-### 1. Start the server
+Verify the server works end-to-end without an editor:
 
 ```bash
-# Terminal 1: launch the server with debug logging
-cd /path/to/jcllsp
-cargo run -p jcl-lsp --release
-```
+# Build and launch the server
+cargo run -p jcl-lsp --release 2>/tmp/jcl-lsp.log &
+sleep 1
 
-The server waits for LSP input on stdin. You'll see:
-```
-INFO jcl_lsp: Starting JCL LSP server name=jcl-lsp version=0.1.0 transport=stdio
-```
-
-### 2. Open Neovim with test data
-
-```bash
-# Terminal 2: open a malformed JCL file
-RUST_LOG=jcl_lsp=debug nvim testdata/malformed.jcl
-```
-
-### 3. Observe diagnostics
-
-With the Neovim config above, the editor will:
-
-1. Detect `.jcl` filetype
-2. Launch `jcl-lsp` as the language server
-3. Receive diagnostics for the file
-
-You should see diagnostics for:
-- Duplicate JOB statement (error, source: jcl-semantic)
-- Malformed EXEC (warning, source: jcl-semantic)
-- Duplicate DD name (error, source: jcl-semantic)
-- Duplicate SET variable (warning, source: jcl-semantic)
-
-### 4. Edit and observe
-
-```bash
-# Still in Neovim, try editing the malformed file:
-# - Delete one of the duplicate JOB lines
-# - Add PGM= to the EXEC
-# - Watch diagnostics update in real-time
-```
-
-### 5. Manual test (without Neovim)
-
-You can also test the server directly by piping LSP messages:
-
-```bash
-# Initialize the server
+# Send an LSP initialize request
 printf 'Content-Length: %d\r\n\r\n%s' \
     $(echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' | wc -c) \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' \
     | cargo run -p jcl-lsp 2>/dev/null
+
+# With Neovim:
+RUST_LOG=jcl_lsp=debug nvim -c "set ft=jcl" anyfile.jcl
 ```
 
-## Test Data
+The server logs to stderr (visible in the terminal that launched it, or check `/tmp/jcl-lsp.log`).
 
-The `testdata/` directory contains sample JCL files for testing:
+## Testing
 
-| File | Description |
-|------|-------------|
-| `valid.jcl` | Complete job with steps, DDs, and comments |
-| `valid.cntl` | Inline procedure (CNTL member) |
-| `valid.proc` | PROC statement with parameters |
-| `malformed.jcl` | Multiple semantic errors (duplicate JOB, DD, SET) |
-| `malformed-execcmd.jcl` | EXEC statements without PGM/PROC |
-| `continuation.jcl` | Continuation lines across multiple lines |
-| `minimal.jcl` | Minimal valid job structure |
+All tests are unit tests co-located with their respective crates:
+
+```bash
+# Run all tests
+cargo test --all
+
+# Run specific crate tests
+cargo test -p jcl-parser
+cargo test -p jcl-analyzer
+cargo test -p jcl-lsp
+cargo test -p jcl-common
+```
+
+Test coverage includes:
+- Valid JCL parsing and analysis
+- Malformed input recovery
+- Continuation line handling
+- IF/THEN/ELSE/ENDIF blocks
+- Duplicate JOB, DD, SET detection
+- Semantic entity resolution (hover, navigation)
+- Completion context detection and prefix filtering
+- Semantic token accuracy and delta encoding
+- Hover content for all documented keywords, parameters, and programs
 
 ## Developing
 
@@ -299,37 +281,41 @@ cargo build -p jcl-lsp --release
 # Terminal 1: build and run the server
 cargo build -p jcl-lsp && cargo run -p jcl-lsp
 
-# Terminal 2: edit a JCL file with Neovim
-RUST_LOG=jcl_lsp=debug nvim testdata/valid.jcl
+# Terminal 2: open any JCL file with Neovim
+RUST_LOG=jcl_lsp=debug nvim myjob.jcl
 
 # Try adding errors and watch diagnostics update
 # The server logs (stderr) show timing and diagnostic counts
+# Test features: hover over keywords, invoke completion, observe semantic highlighting
 ```
 
-## Server Diagnostics
+## Server Capabilities
+
+| Feature | Status | Description |
+|---------|--------|-------------|
+| Diagnostics | ✅ | Syntax + semantic errors/warnings with source tracking |
+| Completion | ✅ | Context-aware: statement keywords, EXEC/DD/JOB params, symbol references |
+| Hover | ✅ | Entity-aware docs for keywords, parameters, programs, names |
+| Semantic tokens | ✅ | AST-driven highlighting (keyword, namespace, function, variable, property, etc.) |
+| IF/THEN/ELSE/ENDIF | ✅ | Full structural parsing, analysis, highlighting |
+| Go-to-definition | ❌ | Planned |
+| References | ❌ | Planned |
+| Rename | ❌ | Planned |
+| Workspace symbols | ❌ | Planned |
+| INCLUDE resolution | ❌ | Future |
+| PROC expansion | ❌ | Future |
+| Dataset validation | ❌ | Future (via jcl-zos) |
+| JES/RACF integration | ❌ | Future (via jcl-zos) |
+
+## Diagnostics Sources
 
 Diagnostics include a `source` field to distinguish origin:
 
 | Source | Stage | Description |
 |--------|-------|-------------|
-| `jcl-syntax` | Parser | Lexical errors (unclosed strings), syntax errors (unexpected tokens) |
+| `jcl` | Parser | Default source for general parse issues |
 | `jcl-semantic` | Analyzer | Semantic issues (duplicate JOB, malformed EXEC, duplicate DD/SET) |
 | `jcl-internal` | Runtime | Internal errors (parser panics caught by panic guard) |
-
-## What's NOT Implemented Yet
-
-These features are planned for future releases:
-
-- Completion (symbolic variable, dataset name proposals)
-- Hover documentation (JCL keyword reference)
-- Semantic tokens (syntax highlighting)
-- Go-to-definition / references
-- Workspace-level indexing
-- INCLUDE resolution
-- PROC expansion
-- Dataset existence checks
-- JES-specific validation
-- RACF integration
 
 ## z/OS USS Portability Goals
 
