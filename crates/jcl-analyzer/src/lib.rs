@@ -506,9 +506,9 @@ impl SemanticAnalyzer {
     /// Rules:
     /// - IF condition references should validate step names exist
     ///   (basic: step names in the condition are checked against
-    ///    previously defined step symbols).
+    ///   previously defined step symbols).
     /// - Statements within THEN/ELSE bodies are visited recursively
-    ///    for symbol extraction and validation.
+    ///   for symbol extraction and validation.
     ///
     /// Entities extracted:
     /// - `Keyword`: IF, THEN, ELSE (if present), ENDIF

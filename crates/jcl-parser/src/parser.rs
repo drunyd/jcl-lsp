@@ -1921,7 +1921,7 @@ mod tests {
     #[test]
     fn test_if_then_continuation() {
         let input = "//MYJOB JOB CLASS=A,\n//             MSGCLASS=X\n// IF (COND) THEN\n//STEP1 EXEC PGM=X\n// ENDIF\n";
-        let (file, diags) = parse(&input);
+        let (file, diags) = parse(input);
         if diags.is_empty() {
             // Continuation was detected via try_skip_continuation:
             // MSGCLASS=X is merged into JOB params (not a separate statement).
@@ -1930,7 +1930,7 @@ mod tests {
                 file.statements.len(),
                 2,
                 "JOB + IF block (continuation merged into JOB): got {:?}",
-                file.statements.iter().map(|s| std::mem::discriminant(s)).collect::<Vec<_>>()
+                file.statements.iter().map(std::mem::discriminant).collect::<Vec<_>>()
             );
             assert_job(&file.statements[0], Some("MYJOB"), 2);
         } else {

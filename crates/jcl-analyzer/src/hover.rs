@@ -430,6 +430,41 @@ impl HoverProvider {
                 .with_example("//MYJOB  JOB  CLASS=A")
                 .with_example("//DD1    DD   SYSOUT=*,CLASS=B")),
 
+            // ── COND ─────────────────────────────────────────────────────────
+            //
+            // COND is operationally confusing because its semantics are negative:
+            // it specifies when to SKIP a step, not when to execute. This is the
+            // opposite of most programming-language conditionals (if-then-execute),
+            // which makes it a common source of errors for new JCL users.
+            //
+            // Examples are included to demonstrate the skip-vs-execute distinction
+            // with concrete return-code comparisons. The relationship between
+            // semantic understanding and hover education is critical here —
+            // explaining what COND does in operational terms helps users
+            // internalize the negative logic.
+            //
+            // COND can appear on both JOB (default for all steps) and EXEC
+            // (overrides JOB-level for this step only).
+            "COND" => Some(HoverContent::new(
+                HoverKind::Parameter,
+                "EXEC/JOB Parameter: COND",
+                "Controls conditional step bypass behavior. \
+                 Important: COND specifies when a step should be SKIPPED, \
+                 not when it should run. This inverted logic is a common \
+                 source of confusion in JCL programming.",
+            )
+            .with_detail("Format: COND=(return_code,operator) — compares prior step return codes")
+            .with_detail("Operators: EQ (equal), NE (not equal), LT (less than), LE (less or equal), GT (greater than), GE (greater or equal)")
+            .with_detail("COND=(0,NE) means: skip this step unless the previous step completed with RC=0")
+            .with_detail("COND=(4,LT) means: skip this step if a previous step return code is less than 4")
+            .with_detail("JOB-level COND sets default skip criteria for all steps")
+            .with_detail("EXEC-level COND overrides JOB defaults for that specific step")
+            .with_detail("If COND evaluates true, the step is bypassed; execution continues at next step or end-of-job")
+                .with_example("//STEP2  EXEC  PGM=MYPROG,COND=(4,LT)")
+                .with_example("//STEP2  EXEC  PGM=MYPROG,COND=(0,NE)")
+                .with_example("//STEP2  EXEC  PGM=MYPROG,COND=EVEN")
+                .with_example("//STEP2  EXEC  PGM=MYPROG,COND=ONLY")),
+
             _ => None,
         }
     }
@@ -775,6 +810,60 @@ mod tests {
     }
 
     #[test]
+    fn test_hover_parameter_cond() {
+        let provider = HoverProvider::new();
+        let entity = make_entity(SemanticEntity::Parameter, "COND");
+        assert_hover(&provider, &entity, HoverKind::Parameter, "EXEC/JOB Parameter: COND");
+    }
+
+    #[test]
+    fn test_hover_cond_clarifies_skip_semantics() {
+        let provider = HoverProvider::new();
+        let entity = make_entity(SemanticEntity::Parameter, "COND");
+        let content = provider.hover_for_entity(&entity).unwrap();
+        // The summary must explain the critical skip-vs-execute distinction
+        assert!(
+            content.summary.contains("SKIPPED"),
+            "COND hover must clarify that COND specifies when to SKIP, got: {}",
+            content.summary,
+        );
+    }
+
+    #[test]
+    fn test_hover_cond_has_examples() {
+        let provider = HoverProvider::new();
+        let entity = make_entity(SemanticEntity::Parameter, "COND");
+        let content = provider.hover_for_entity(&entity).unwrap();
+        assert!(
+            !content.examples.is_empty(),
+            "COND hover must include examples",
+        );
+        // Examples should include the common (4,LT) and (0,NE) patterns
+        let all_examples: String = content.examples.join(" ");
+        assert!(all_examples.contains("4,LT") || all_examples.contains("0,NE"));
+    }
+
+    #[test]
+    fn test_hover_cond_has_expected_detail_content() {
+        let provider = HoverProvider::new();
+        let entity = make_entity(SemanticEntity::Parameter, "COND");
+        let content = provider.hover_for_entity(&entity).unwrap();
+        let all_details: String = content.details.join(" ");
+        assert!(
+            all_details.contains("COND=(0,NE)"),
+            "COND hover should explain (0,NE) meaning"
+        );
+        assert!(
+            all_details.contains("COND=(4,LT)"),
+            "COND hover should explain (4,LT) meaning"
+        );
+        assert!(
+            all_details.contains("skip") || all_details.contains("SKIP"),
+            "COND hover should mention skip behavior"
+        );
+    }
+
+    #[test]
     fn test_hover_parameter_unknown() {
         let provider = HoverProvider::new();
         let entity = make_entity(SemanticEntity::Parameter, "UNKNOWN");
@@ -916,7 +1005,7 @@ mod tests {
     #[test]
     fn test_hover_all_parameters_have_documentation() {
         let provider = HoverProvider::new();
-        let params = ["PGM", "DSN", "DISP", "SPACE", "UNIT", "SYSOUT", "MSGCLASS", "MSGLEVEL", "CLASS"];
+        let params = ["PGM", "DSN", "DISP", "SPACE", "UNIT", "SYSOUT", "MSGCLASS", "MSGLEVEL", "CLASS", "COND"];
         for p in &params {
             let entity = make_entity(SemanticEntity::Parameter, p);
             let result = provider.hover_for_entity(&entity);

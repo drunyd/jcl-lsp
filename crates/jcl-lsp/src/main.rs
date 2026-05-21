@@ -81,6 +81,6 @@ async fn main() {
 mod tests {
     #[test]
     fn test_main_module_exists() {
-        assert!(true);
+        // Module existence verified by successful compilation
     }
 }
